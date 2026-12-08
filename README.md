@@ -11,7 +11,8 @@ recomenda ajustes para a sua GPU e abre o jogo pelo botão **Jogar**.
 
 Executável 100% em C# (.NET Framework 4.x), sem PowerShell e sem dependências externas: compila apenas com o `csc.exe` que já vem no Windows.
 <p align="center">
-  <img width="1171" height="776" alt="ANR FG Manager" src="https://github.com/user-attachments/assets/4c021134-5bf4-4208-b27f-cda211441607" />
+  <img width="1180" height="780" alt="image" src="https://github.com/user-attachments/assets/8eeeb55b-6528-423d-bb73-1bee2d52cd9a" />
+
 </p>
 
 ## Recursos
