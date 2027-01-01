@@ -15,8 +15,6 @@
 |---|---|
 | `ANR-FG-Manager-Setup.exe` | Instalador completo (com o pacote). Recomendado. |
 | `ANR-FG-Manager.exe` | Versão completa portátil. |
-| `ANR-FG-Manager-Lean-Setup.exe` | Instalador enxuto (baixa o pacote na primeira execução). |
-| `ANR-FG-Manager-Lean.exe` | Versão enxuta portátil. |
 
 ## Atualizar
 Abra *vX.Y.Z · atualizações* no canto do cabeçalho > *Atualizar o programa*, ou rode o Setup de novo. Se a 0.2.x não aparecer, marque *Incluir pré-lançamentos* em *Configurações*.
