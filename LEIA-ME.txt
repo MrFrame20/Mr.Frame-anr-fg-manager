@@ -1,0 +1,85 @@
+﻿ANR FG Manager v2.7.1 - Executavel 100% C# (sem PowerShell)
+============================================================
+
+GERAR OS ARQUIVOS
+1. Extraia este .zip para uma pasta no Windows.
+2. Coloque nessa mesma pasta o pacote COMPLETO: anr-0.2.1-optiscaler-full.zip (ANR 0.2.x) ou anr-fg-V.B20-full.zip (ANR FG antigo). Nao servem "standalone", "addon" nem "source".
+3. Duplo clique em build.cmd. Ele gera dois arquivos (tambem copiados para a pasta "dist"):
+   - ANR-FG-Manager-Setup.exe : o INSTALADOR. E o unico arquivo que voce precisa guardar/distribuir.
+   - ANR-FG-Manager.exe       : versao portatil (sem instalar).
+   Se aparecer erro de compilacao, copie a mensagem inteira e envie.
+
+VERSAO ENXUTA (sem o pacote embutido)
+- "build.cmd lean" gera ANR-FG-Manager-Lean.exe e ANR-FG-Manager-Lean-Setup.exe sem precisar do .zip.
+  Na primeira execucao ela pergunta e baixa o pacote oficial do GitHub (apex-compute/ANR).
+
+NOVIDADES DA 2.7.1: pacote ANR 0.2.x (FG+SR+RR), cache/token contra o limite de consultas do GitHub.
+NOVIDADES DA 2.7.0 (resumo; detalhes em RELEASE-v2.7.0.md)
+- Selos REPARAR / ATUALIZAR na lista; botao Reparar instalacao; Atualizar so os desatualizados.
+- Perfis, acoes em lote (selecione varios jogos), Copiar diagnostico, log colorido com filtro,
+  estado do FG no cabecalho, iniciar com o Windows, backup das configuracoes, idioma English.
+- Build automatico no GitHub: .github\workflows\release.yml (veja README.md). Assinatura: SIGNING.md.
+
+INSTALADOR
+- Instala por usuario (nao pede administrador) em %LOCALAPPDATA%\Programs\ANR FG Manager.
+- Cria atalhos (Menu Iniciar e Area de Trabalho) e registra em "Aplicativos e recursos",
+  de onde da para desinstalar. A desinstalacao pergunta se deve apagar tambem configuracoes e cache.
+- Rodar o Setup de novo atualiza a instalacao existente. "Setup /update" faz isso em silencio.
+
+ATUALIZACOES (link "vX.Y.Z · atualizacoes" no canto do cabecalho)
+1) PACOTE ANR FG (principal): o programa consulta o GitHub oficial (apex-compute/ANR, padrao).
+   Quando sai uma release nova (ex.: FG-V.B21), o link avisa. "Baixar e importar" baixa o
+   anr-fg-...-full.zip, confere o SHA-256 (quando o GitHub informa), importa o pacote e oferece
+   reinstalar o ANR FG em todos os jogos que ja o usam. "Voltar ao pacote embutido" desfaz.
+2) PROGRAMA (opcional): so se voce publicar releases do proprio ANR FG Manager em um repositorio
+   seu. Deixe o campo em branco se nao usa. Para publicar uma versao nova do programa:
+   - aumente a versao em src\PackageAndInstaller.cs (AppVersion), src\AssemblyInfo.cs e
+     installer\SetupAssemblyInfo.cs;
+   - rode build.cmd;
+   - crie uma Release com a tag da versao (ex.: v2.3.0) e anexe ANR-FG-Manager.exe e/ou
+     ANR-FG-Manager-Setup.exe (nomes exatos).
+   Repositorios ja embutidos (podem ser trocados na janela de atualizacoes):
+   - pacote ANR FG:  https://github.com/apex-compute/ANR/releases
+   - este programa:  https://github.com/MrFrame20/Mr.Frame-anr-fg-manager/releases
+3) Importar manualmente: "Escolher arquivo .zip" aceita um pacote que voce ja baixou.
+- O repositorio padrao do pacote pode ser mudado em src\AppUpdater.cs (DefaultPackageRepo).
+
+NOVIDADES DA v2.3.0
+- Janelas de Atualizacoes e Configuracoes redimensionaveis; linhas vazias somem (sem buracos) e
+  a janela cresce sozinha quando aparece uma mensagem. Cada secao tem o link "abrir releases".
+- Abas sem cortes: o painel nao rola mais sozinho ao clicar em um controle; a rolagem volta ao topo
+  ao trocar de aba e so aparece se a janela for pequena.
+- Logs: "Ao vivo" (acompanha o arquivo em tempo real, segue o log mais novo quando o jogo abre de
+  novo, com "Seguir o fim") e "Arquivo" (mostra o arquivo parado, como esta).
+
+NOVIDADES DA v2.4.0
+- Configuracoes > "Atualizacoes: canal e versoes anteriores":
+  * opcoes para incluir pre-lancamentos (pre-release) nas atualizacoes do pacote e do programa;
+  * "Versoes anteriores do pacote ANR FG..." e "Versoes anteriores do programa...": listam as
+    releases do GitHub e instalam a escolhida (serve para voltar atras se a mais nova der problema).
+- As abas so rolam quando a janela e pequena (acaba o corte do topo); dialogos com rolagem propria.
+- Notas de release aparecem sem simbolos de Markdown na janela de atualizacoes.
+- A descricao pronta da release esta em RELEASE-v2.4.0.md (cole no GitHub).
+
+v2.4.1
+- Cada aba tem a propria rolagem (so aparece se a janela for menor que a aba): acaba o corte do topo.
+- "Versoes anteriores": caixa "Mostrar pre-lancamentos" dentro do proprio dialogo e aviso de quantos estao
+  escondidos. (Releases marcadas como Pre-release no GitHub ficam escondidas por padrao.)
+- Descricao pronta da release: RELEASE-v2.4.1.md.
+
+v2.4.2
+- Corrige o topo das abas escondido atras da barra de abas: cabecalho, abas e conteudo agora sao
+  posicionados por coordenadas (sem encaixe automatico). Descricao da release: RELEASE-v2.4.2.md.
+
+v2.5.0
+- Configuracoes: "Ao fechar a janela (X), manter o programa na bandeja" + botao "Sair do programa agora"
+  (tambem: botao direito no icone da bandeja > Sair).
+- Banner da internet para jogos sem banner (SteamGridDB com chave opcional > loja da Steam > Wikipedia),
+  com menu de botao direito (buscar, escolher imagem, remover). Novo arquivo: src\BannerService.cs.
+- Instancia unica: abrir de novo traz a janela da bandeja. Descricao da release: RELEASE-v2.5.0.md.
+
+v2.6.0
+- Aba "Overlay FPS": opcoes do overlay de FPS do OptiScaler, com escopo Global (todos os jogos) ou
+  "So este jogo". Novo arquivo: src\FpsOverlay.cs.
+- Reinstalar/atualizar o ANR FG agora mantem o overlay de FPS e os atalhos (antes o OptiScaler.ini do pacote
+  sobrescrevia). Descricao da release: RELEASE-v2.6.0.md.

@@ -177,6 +177,18 @@ namespace AnrFgManager
                 "Remover também as configurações, o cache de jogos e as imagens do programa?\n(" + InstallInfo.UserDataDir + ")",
                 "Desinstalar", true);
 
+            // fecha o programa se ele estiver rodando (inclusive escondido na bandeja)
+            try
+            {
+                int me = Process.GetCurrentProcess().Id;
+                foreach (Process other in Process.GetProcessesByName("ANR-FG-Manager"))
+                {
+                    if (other.Id == me) continue;
+                    try { other.Kill(); } catch { }
+                }
+            }
+            catch { }
+
             InstallInfo.RemoveShortcuts();
             InstallInfo.UnregisterUninstall();
             if (wipe)

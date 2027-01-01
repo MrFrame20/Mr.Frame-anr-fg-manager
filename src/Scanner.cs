@@ -21,6 +21,7 @@ namespace AnrFgManager
         public string Engine = "";
         public string Reason = "";
         public string Status = "";
+        public string Health = "";
         public string Place = "";
         public string AppId = "";
         public bool IsGame;

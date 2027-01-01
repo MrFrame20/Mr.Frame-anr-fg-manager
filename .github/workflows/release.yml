@@ -1,0 +1,74 @@
+name: Release
+
+# Ao criar uma tag como v2.7.0 e enviar para o GitHub, este fluxo compila os dois
+# executaveis (completo e enxuto) e publica a Release com eles anexados.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      package_tag:
+        description: 'Tag do pacote em apex-compute/ANR (vazio: a release mais recente)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PACKAGE_REPO: apex-compute/ANR
+    steps:
+      - uses: actions/checkout@v4
+
+      # a versao COMPLETA embute o pacote oficial do ANR FG: baixa o mais recente do repositorio da Apex
+      # Tag do pacote: a entrada manual, ou a variavel do repositorio PACKAGE_TAG (Settings > Variables), ou a mais recente.
+      # Formatos aceitos: anr-0.2.x-optiscaler-full.zip (ANR 0.2.x) e anr-fg-V.B##-full.zip (ANR FG antigo).
+      - name: Baixar o pacote ANR (-full.zip)
+        shell: pwsh
+        env:
+          PKG_TAG: ${{ inputs.package_tag || vars.PACKAGE_TAG }}
+        run: |
+          $tagArgs = @()
+          if ($env:PKG_TAG) { $tagArgs = @($env:PKG_TAG) }
+          gh release download @tagArgs --repo $env:PACKAGE_REPO --pattern "anr-*-optiscaler-full.zip" --dir .
+          if ($LASTEXITCODE -ne 0) {
+            gh release download @tagArgs --repo $env:PACKAGE_REPO --pattern "anr-fg-*-full.zip" --dir .
+          }
+          $pk = @(Get-ChildItem anr-*-full.zip | Where-Object { $_.Name -notmatch "source" })
+          $pk | ForEach-Object { Write-Host "Pacote: $($_.Name)" }
+          if ($pk.Count -lt 1) { throw "Nenhum pacote -full.zip baixado" }
+          if ($pk.Count -gt 1) { throw "Mais de um pacote baixado; informe a tag" }
+
+      - name: Compilar versao completa
+        shell: cmd
+        run: build.cmd
+
+      - name: Compilar versao enxuta
+        shell: cmd
+        run: build.cmd lean
+
+      - name: Reunir os arquivos
+        shell: pwsh
+        run: |
+          Get-ChildItem dist | Format-Table Name, Length
+          $names = "ANR-FG-Manager.exe","ANR-FG-Manager-Setup.exe","ANR-FG-Manager-Lean.exe","ANR-FG-Manager-Lean-Setup.exe"
+          foreach ($n in $names) { if (-not (Test-Path "dist\$n")) { throw "Faltou dist\$n" } }
+
+      - name: Publicar a Release
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = "RELEASE-$tag.md"
+          $files = @("dist\ANR-FG-Manager-Setup.exe","dist\ANR-FG-Manager.exe","dist\ANR-FG-Manager-Lean-Setup.exe","dist\ANR-FG-Manager-Lean.exe")
+          $pre = @()
+          if ($tag -match "-(rc|beta|alpha|pre)") { $pre = @("--prerelease") }
+          if (Test-Path $notes) {
+            gh release create $tag @files --title $tag --notes-file $notes @pre
+          } else {
+            gh release create $tag @files --title $tag --generate-notes @pre
+          }

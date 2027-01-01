@@ -48,6 +48,16 @@ namespace AnrFgManager
         private Bitmap heroImg;
         private ReleaseInfo pendingRelease;
         private ReleaseInfo pendingPackage;
+        private bool reallyExit;
+        private Panel tabFps;
+        private CardPanel cardFpsScope, cardFpsMain, cardFpsAdv;
+        private Button btnFpsGlobal, btnFpsGame, btnFpsSave, btnFpsReload, btnFpsAdv;
+        private Label lblFpsInfo, lblFpsMsg;
+        private bool fpsScopeGlobal = true;
+        private readonly List<FpsRowUi> fpsRows = new List<FpsRowUi>();
+        private bool trayHintShown;
+        private readonly HashSet<string> bannerSearching = new HashSet<string>();
+        private System.Threading.EventWaitHandle showEvent;
         private string headerIconExe = "";
         private string bannerGameKey;
         private string bannerFor = "";
@@ -64,6 +74,8 @@ namespace AnrFgManager
         private Label lblGameName;
         private Label lblMeta;
         private Label lblStatus;
+        private Label lblFgLive;
+        private System.Windows.Forms.Timer fgLiveTimer;
         private Button btnInstall;
         private Button btnUninstall;
         private RoundBox txtGame;
@@ -77,7 +89,7 @@ namespace AnrFgManager
 
         // Install tab
         private DarkCombo cmbProxy;
-        private Button btnResetAll;
+        private Button btnResetAll, btnRepair, btnProfiles, btnDiag;
         private TextBox txtOut;
 
         // ANR FG tab
@@ -108,7 +120,22 @@ namespace AnrFgManager
 
         // Logs tab
         private DarkCombo cmbLogFile;
-        private TextBox txtLog;
+        private RichTextBox txtLog;
+        private RoundBox txtLogFilter;
+        private DarkCombo cmbLogLevel;
+        private System.Windows.Forms.Timer logFilterTimer;
+        private string logPartial = "";
+        private System.Windows.Forms.Timer logTimer;
+        private string logPath = "";
+        private long logPos;
+        private Decoder logDec = Encoding.UTF8.GetDecoder();
+        private bool logLive = true;
+        private bool logFollowNewest = true;
+        private bool logSuppress;
+        private DateTime logLastGrow = DateTime.MinValue;
+        private Button btnLogLive, btnLogStatic, btnLogRefresh, btnLogCopy, btnLogFolder, btnLogZip;
+        private DarkCheck chkLogFollow;
+        private Label lblLogState;
 
         // State
         private readonly List<GameInfo> dgGames = new List<GameInfo>();
@@ -132,7 +159,7 @@ namespace AnrFgManager
             Text = "ANR FG Manager";
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
             ClientSize = new Size(Math.Min(1180, wa.Width - 40), Math.Min(780, wa.Height - 60));
-            MinimumSize = new Size(920, 580);
+            MinimumSize = new Size(980, 660);
             StartPosition = FormStartPosition.CenterScreen;
             Font = Theme.Font;
             BackColor = Theme.Bg;
@@ -177,9 +204,15 @@ namespace AnrFgManager
 
             tip = Theme.CreateDarkTooltip();
             settings = AppSettings.Load();
+            Loc.Init(settings.Language);
+            AppUpdater.Token = settings.GithubToken ?? "";
 
             BuildUi();
             BuildTray();
+            BuildLogTimer();
+            StartSingleInstanceListener();
+            Loc.Apply(this, tip);
+            if (Loc.En && tray != null && tray.ContextMenuStrip != null) Loc.ApplyMenu(tray.ContextMenuStrip.Items);
 
             loadingPrefs = true;
             cmbSort.SelectedIndex = Math.Min(4, Math.Max(0, settings.Sort));
@@ -200,11 +233,20 @@ namespace AnrFgManager
             timer.Interval = 250;
             timer.Tick += delegate { PumpScanner(); };
 
-            FormClosing += delegate
+            FormClosing += delegate(object s, FormClosingEventArgs e)
             {
+                if (!reallyExit && settings.CloseToTray && e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                    HideToTray(!trayHintShown);
+                    trayHintShown = true;
+                    return;
+                }
                 Scanner.Cancel();
                 timer.Stop();
                 if (watchTimer != null) watchTimer.Stop();
+                if (logTimer != null) logTimer.Stop();
+                if (fgLiveTimer != null) fgLiveTimer.Stop();
                 if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
             };
             FormClosed += delegate
@@ -220,8 +262,14 @@ namespace AnrFgManager
                 LayoutHeader();
                 LayoutPages();
                 timer.Start();
+                fgLiveTimer = new System.Windows.Forms.Timer();
+                fgLiveTimer.Interval = 2500;
+                fgLiveTimer.Tick += delegate { UpdateFgLive(); };
+                fgLiveTimer.Start();
                 StartScan(false);
                 StartUpdateCheck();
+                if (Program.StartInTray) BeginInvoke(new MethodInvoker(delegate { HideToTray(false); }));
+                if (!PackageStore.HasPackage) BeginInvoke(new MethodInvoker(EnsurePackage));
             };
         }
 
@@ -357,7 +405,7 @@ namespace AnrFgManager
             lvGames = new DoubleBufferedListView();
             lvGames.View = View.Details;
             lvGames.FullRowSelect = true;
-            lvGames.MultiSelect = false;
+            lvGames.MultiSelect = true;
             lvGames.HideSelection = false;
             lvGames.HeaderStyle = ColumnHeaderStyle.None;
             lvGames.BorderStyle = BorderStyle.None;
@@ -418,12 +466,29 @@ namespace AnrFgManager
             ctx.Items.Add("-");
             ToolStripItem miHide = ctx.Items.Add("Ocultar (não é um jogo)");
             ToolStripItem miDel = ctx.Items.Add("Remover da lista (só jogos manuais)");
+            ctx.Items.Add("-");
+            ToolStripItem miBatchInst = ctx.Items.Add("Instalar / atualizar o ANR FG nos selecionados");
+            ToolStripItem miBatchUn = ctx.Items.Add("Desinstalar o ANR FG dos selecionados");
+            ToolStripItem miBatchProf = ctx.Items.Add("Aplicar um perfil aos selecionados...");
+            miBatchInst.ForeColor = miBatchUn.ForeColor = miBatchProf.ForeColor = Theme.Text;
+            miBatchInst.Click += delegate { BatchInstall(SelectedGames()); };
+            miBatchUn.Click += delegate { BatchUninstall(SelectedGames()); };
+            miBatchProf.Click += delegate { ShowProfilesDialog(); };
+            ctx.Items.Add("-");
+            ToolStripItem miBanSearch = ctx.Items.Add("Banner: buscar na internet...");
+            ToolStripItem miBanFile = ctx.Items.Add("Banner: escolher imagem...");
+            ToolStripItem miBanDel = ctx.Items.Add("Banner: remover o personalizado");
+            miBanSearch.ForeColor = miBanFile.ForeColor = miBanDel.ForeColor = Theme.Text;
+            miBanSearch.Click += delegate { BannerSearchDialog(); };
+            miBanFile.Click += delegate { BannerPickFile(); };
+            miBanDel.Click += delegate { BannerRemove(); };
             miPlay.ForeColor = miExe.ForeColor = miRoot.ForeColor = miCopy.ForeColor = miHide.ForeColor = miDel.ForeColor = Theme.Text;
             ctx.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e)
             {
                 if (lvGames.SelectedItems.Count == 0) { e.Cancel = true; return; }
                 GameInfo sel = lvGames.SelectedItems[0].Tag as GameInfo;
-                miDel.Enabled = (sel != null && sel.Manual);
+                miDel.Enabled = (sel != null && sel.Manual) && lvGames.SelectedItems.Count == 1;
+                miPlay.Enabled = lvGames.SelectedItems.Count == 1;
             };
             miPlay.Click += delegate { PlayGame(GetCurrentGame()); };
             miExe.Click += delegate { GameInfo g = GetCurrentGame(); if (g != null && !string.IsNullOrEmpty(g.ExeDir)) Process.Start("explorer.exe", g.ExeDir); };
@@ -471,10 +536,10 @@ namespace AnrFgManager
             pMain = new Panel();
             pMain.Dock = DockStyle.Fill;
             pMain.BackColor = Theme.Panel;
-            pMain.Resize += delegate { Theme.SetRoundRegion(pMain, 18); };
+            pMain.Resize += delegate { Theme.SetRoundRegion(pMain, 18); LayoutMain(); };
 
             pEmpty = new Panel();
-            pEmpty.Dock = DockStyle.Fill;
+            pEmpty.Dock = DockStyle.None;
             pEmpty.BackColor = Theme.Panel;
             Label lblEmpty = new Label();
             lblEmpty.Dock = DockStyle.Fill;
@@ -487,7 +552,7 @@ namespace AnrFgManager
             // Cabecalho (banner)
             pHeader = new BufPanel();
             pHeader.Height = 56;
-            pHeader.Dock = DockStyle.Top;
+            pHeader.Dock = DockStyle.None;
             pHeader.BackColor = Theme.Panel;
             pHeader.Paint += HeaderPaint;
             pHeader.Resize += delegate { LayoutHeader(); pHeader.Invalidate(); };
@@ -501,6 +566,13 @@ namespace AnrFgManager
             lblMeta.ForeColor = Theme.Muted;
             lblMeta.AutoEllipsis = true;
             lblMeta.BackColor = Color.Transparent;
+
+            lblFgLive = new Label();
+            lblFgLive.Font = Theme.FontB;
+            lblFgLive.ForeColor = Theme.Ok;
+            lblFgLive.AutoEllipsis = true;
+            lblFgLive.BackColor = Color.Transparent;
+            lblFgLive.Visible = false;
 
             lblStatus = new Label();
             lblStatus.Font = Theme.FontB;
@@ -568,6 +640,7 @@ namespace AnrFgManager
 
             headerGameCtls = new Control[] { lblGameName, lblMeta, lblStatus, btnPlay, btnInstall, btnUninstall, txtGame, btnBrowse, btnOpenGame };
             pHeader.Controls.AddRange(headerGameCtls);
+            pHeader.Controls.Add(lblFgLive);
             pHeader.Controls.Add(btnMin);
             pHeader.Controls.Add(btnMax);
             pHeader.Controls.Add(btnClose);
@@ -578,35 +651,54 @@ namespace AnrFgManager
             WireDrag(lblGameName);
             WireDrag(lblMeta);
             WireDrag(lblStatus);
+            WireDrag(lblFgLive);
+
+            ContextMenuStrip hm = new ContextMenuStrip();
+            hm.BackColor = Theme.Panel;
+            hm.ForeColor = Theme.Text;
+            hm.Renderer = new ToolStripProfessionalRenderer(new DarkColors());
+            ToolStripItem hmSearch = hm.Items.Add("Buscar banner na internet...");
+            ToolStripItem hmFile = hm.Items.Add("Escolher imagem de banner...");
+            ToolStripItem hmDel = hm.Items.Add("Remover o banner personalizado");
+            hmSearch.ForeColor = hmFile.ForeColor = hmDel.ForeColor = Theme.Text;
+            hmSearch.Click += delegate { BannerSearchDialog(); };
+            hmFile.Click += delegate { BannerPickFile(); };
+            hmDel.Click += delegate { BannerRemove(); };
+            pHeader.ContextMenuStrip = hm;
+            lblGameName.ContextMenuStrip = hm;
+            lblMeta.ContextMenuStrip = hm;
+            lblStatus.ContextMenuStrip = hm;
 
             // Abas (pilulas)
             pNav = new Panel();
-            pNav.Dock = DockStyle.Top;
+            pNav.Dock = DockStyle.None;
             pNav.Height = 52;
             pNav.BackColor = Theme.Panel;
 
             pHost = new Panel();
-            pHost.Dock = DockStyle.Fill;
+            pHost.Dock = DockStyle.None;
             pHost.BackColor = Theme.Panel;
-            pHost.AutoScroll = true;
+            pHost.AutoScroll = false;
             pHost.AutoScrollMinSize = new Size(660, 440);
             Theme.SetDarkScroll(pHost);
 
-            tabInstall = NewPage();
-            tabFg = NewPage();
-            tabOpti = NewPage();
-            tabReco = NewPage();
-            tabLogs = NewPage();
-            pages = new Panel[] { tabInstall, tabFg, tabOpti, tabReco, tabLogs };
+            tabInstall = NewPage(PageMinHeights[0]);
+            tabFg = NewPage(PageMinHeights[1]);
+            tabOpti = NewPage(PageMinHeights[2]);
+            tabReco = NewPage(PageMinHeights[3]);
+            tabFps = NewPage(PageMinHeights[4]);
+            tabLogs = NewPage(PageMinHeights[5]);
+            pages = new Panel[] { tabInstall, tabFg, tabOpti, tabReco, tabFps, tabLogs };
             pHost.Controls.AddRange(pages);
 
             BuildTabInstall();
             BuildTabFg();
             BuildTabOpti();
             BuildTabReco();
+            BuildTabFps();
             BuildTabLogs();
 
-            string[] navNames = new string[] { "Instalação", "ANR FG", "OptiScaler", "Recomendação", "Logs" };
+            string[] navNames = new string[] { "Instalação", "ANR FG", "OptiScaler", "Recomendação", "Overlay FPS", "Logs" };
             navLabels = new Label[navNames.Length];
             int nx = 18;
             for (int i = 0; i < navNames.Length; i++)
@@ -617,9 +709,9 @@ namespace AnrFgManager
                 l.Cursor = Cursors.Hand;
                 l.BackColor = Theme.Panel;
                 int tw = TextRenderer.MeasureText(navNames[i], Theme.FontB).Width;
-                l.Size = new Size(tw + 34, 36);
+                l.Size = new Size(tw + 28, 36);
                 l.Location = new Point(nx, 8);
-                nx += l.Width + 6;
+                nx += l.Width + 4;
                 l.Tag = "";
                 l.Paint += NavPaint;
                 l.Click += delegate { ShowPage(idx); };
@@ -715,40 +807,72 @@ namespace AnrFgManager
             lblGameName.SetBounds(104, 58, tw, 38);
             lblMeta.SetBounds(106, 98, tw, 20);
             lblStatus.SetBounds(106, 122, tw, 22);
+            lblFgLive.SetBounds(106, 146, tw, 20);
             int by = 170;
             btnOpenGame.SetBounds(right - 110, by, 110, 34);
             btnBrowse.SetBounds(right - 110 - 8 - 100, by, 100, 34);
             txtGame.SetBounds(24, by, Math.Max(100, right - 110 - 8 - 100 - 8 - 24), 34);
         }
 
+        private int headerH = 56;
+        private bool detailMode;
+        private const int NavH = 52;
+
+        // posiciona cabecalho, abas e conteudo do painel direito (um embaixo do outro, sem sobreposicao)
+        private void LayoutMain()
+        {
+            if (pMain == null || pHeader == null || pNav == null || pHost == null || pEmpty == null) return;
+            int W = pMain.ClientSize.Width;
+            int H = pMain.ClientSize.Height;
+            if (W < 50 || H < 50) return;
+            pHeader.SetBounds(0, 0, W, headerH);
+            if (detailMode)
+            {
+                pNav.SetBounds(0, headerH, W, NavH);
+                pHost.SetBounds(0, headerH + NavH, W, Math.Max(0, H - headerH - NavH));
+            }
+            pEmpty.SetBounds(0, headerH, W, Math.Max(0, H - headerH));
+            pHeader.BringToFront();
+        }
+
         private void SetDetailMode(bool has)
         {
             if (pHeader == null || headerGameCtls == null) return;
-            pHeader.Height = has ? 218 : 56;
+            headerH = has ? 218 : 56;
+            detailMode = has;
             for (int i = 0; i < headerGameCtls.Length; i++) headerGameCtls[i].Visible = has;
+            if (lblFgLive != null) lblFgLive.Visible = has && lblFgLive.Text.Length > 0;
             pNav.Visible = has;
             pHost.Visible = has;
             pEmpty.Visible = !has;
+            LayoutMain();
             LayoutHeader();
             pHeader.Invalidate();
         }
 
         private void LayoutPages()
         {
-            if (tabInstall == null || cardOut == null || gbFg == null || gbOpti == null || cardPc == null || cardLog == null || lblVc == null) return;
-            int W = tabInstall.ClientSize.Width;
-            int H = tabInstall.ClientSize.Height;
+            if (tabInstall == null || txtLogFilter == null || cardOut == null || gbFg == null || gbOpti == null || cardPc == null || cardLog == null || lblVc == null || btnLogZip == null || lblLogState == null || tabFps == null || cardFpsScope == null || btnFpsSave == null) return;
+            for (int pi = 0; pi < pages.Length; pi++)
+            {
+                if (pages[pi].ClientSize.Height >= PageMinHeights[pi] && pages[pi].AutoScrollPosition.Y != 0)
+                    pages[pi].AutoScrollPosition = new Point(0, 0);
+            }
+            Size ps = PageSize(tabInstall, 0);
+            int W = ps.Width;
+            int H = ps.Height;
             if (W > 300 && H > 200)
             {
                 cardOut.SetBounds(18, 140, W - 36, Math.Max(100, H - 140 - 44));
                 lblVc.Location = new Point(W - 18 - lblVc.PreferredWidth, H - 30);
             }
-            W = tabFg.ClientSize.Width;
+            W = PageSize(tabFg, 1).Width;
             if (W > 300) gbFg.Width = W - 36;
-            W = tabOpti.ClientSize.Width;
+            W = PageSize(tabOpti, 2).Width;
             if (W > 300) gbOpti.Width = W - 36;
-            W = tabReco.ClientSize.Width;
-            H = tabReco.ClientSize.Height;
+            ps = PageSize(tabReco, 3);
+            W = ps.Width;
+            H = ps.Height;
             if (W > 300 && H > 200)
             {
                 int half = (W - 36 - 10) / 2;
@@ -761,12 +885,41 @@ namespace AnrFgManager
                 btnRecoRefresh.Top = H - 56;
                 lblRecoMsg.Top = H - 44;
             }
-            W = tabLogs.ClientSize.Width;
-            H = tabLogs.ClientSize.Height;
+            ps = PageSize(tabFps, 4);
+            W = ps.Width;
+            int fy = 14;
+            cardFpsScope.SetBounds(18, fy, W - 36, 128);
+            lblFpsInfo.Width = Math.Max(100, cardFpsScope.Width - 40);
+            fy += 140;
+            cardFpsMain.SetBounds(18, fy, W - 36, cardFpsMain.Height);
+            fy += cardFpsMain.Height + 12;
+            if (cardFpsAdv.Visible)
+            {
+                cardFpsAdv.SetBounds(18, fy, W - 36, cardFpsAdv.Height);
+                fy += cardFpsAdv.Height + 12;
+            }
+            btnFpsSave.Top = fy;
+            btnFpsReload.Top = fy;
+            btnFpsAdv.Top = fy;
+            lblFpsMsg.Top = fy + 11;
+            int needH = fy + 64;
+            if (tabFps.AutoScrollMinSize.Height != needH) tabFps.AutoScrollMinSize = new Size(660, needH);
+
+            ps = PageSize(tabLogs, 5);
+            W = ps.Width;
+            H = ps.Height;
             if (W > 300 && H > 200)
             {
-                cmbLogFile.Width = Math.Min(W - 36, 720);
-                cardLog.SetBounds(18, 104, W - 36, Math.Max(80, H - 104 - 14));
+                lblLogState.SetBounds(Math.Max(300, W - 18 - 360), 22, Math.Max(40, Math.Min(360, W - 300 - 18)), 20);
+                int bx = W - 18;
+                bx -= btnLogZip.Width; btnLogZip.Left = bx;
+                bx -= 8 + btnLogFolder.Width; btnLogFolder.Left = bx;
+                bx -= 8 + btnLogCopy.Width; btnLogCopy.Left = bx;
+                bx -= 8 + btnLogRefresh.Width; btnLogRefresh.Left = bx;
+                cmbLogFile.SetBounds(18, 62, Math.Max(160, bx - 12 - 18), cmbLogFile.Height);
+                cmbLogLevel.SetBounds(W - 18 - 190, 106, 190, cmbLogLevel.Height);
+                txtLogFilter.SetBounds(18, 106, Math.Max(120, W - 36 - 190 - 10), 34);
+                cardLog.SetBounds(18, 150, W - 36, Math.Max(80, H - 150 - 14));
             }
         }
 
@@ -841,7 +994,8 @@ namespace AnrFgManager
                 float sw = W / scale;
                 float sh = H / scale;
                 float sx = (img.Width - sw) / 2f;
-                g.DrawImage(img, rect, sx, 0f, sw, sh, GraphicsUnit.Pixel);
+                float sy = ((float)img.Width / img.Height < 1.5f) ? (img.Height - sh) / 2f : 0f;   // capas (retrato): recorta pelo meio
+                g.DrawImage(img, rect, sx, sy, sw, sh, GraphicsUnit.Pixel);
             }
             using (LinearGradientBrush o1 = new LinearGradientBrush(rect, Color.FromArgb(238, 22, 27, 36), Color.FromArgb(60, 22, 27, 36), 0f))
             {
@@ -871,15 +1025,24 @@ namespace AnrFgManager
             }
         }
 
-        private Panel NewPage()
+        private Panel NewPage(int minHeight)
         {
-            Panel p = new Panel();
+            NoJumpPanel p = new NoJumpPanel();
             p.Size = new Size(800, 500);
             p.Dock = DockStyle.Fill;
             p.Visible = false;
             p.BackColor = Theme.Panel;
+            p.AutoScroll = true;                                // so aparece barra se a janela for menor que a aba
+            p.AutoScrollMinSize = new Size(660, minHeight);
+            Theme.SetDarkScroll(p);
             p.Resize += delegate { LayoutPages(); };
             return p;
+        }
+
+        // tamanho "virtual" da aba: nunca menor que o minimo dela (os controles sao posicionados por ele)
+        private Size PageSize(Panel p, int idx)
+        {
+            return new Size(Math.Max(p.ClientSize.Width, 660), Math.Max(p.ClientSize.Height, PageMinHeights[idx]));
         }
 
         private void BuildTabInstall()
@@ -912,6 +1075,16 @@ namespace AnrFgManager
                 catch (Exception ex) { AppendOut("[ERRO] " + ex.Message); }
             };
 
+            btnRepair = Theme.NewButton("Reparar instalação", 236, 88, 150, 38, "ghost");
+            tip.SetToolTip(btnRepair, "Reinstala os arquivos que faltam (ex.: depois de verificar/atualizar o jogo na Steam), mantendo suas configurações");
+            btnRepair.Click += delegate { RepairInstall(); };
+            btnProfiles = Theme.NewButton("Perfis...", 394, 88, 100, 38, "ghost");
+            tip.SetToolTip(btnProfiles, "Perfis prontos (Qualidade, Desempenho...) e os seus: aplica multiplicador, path e overlay de uma vez");
+            btnProfiles.Click += delegate { ShowProfilesDialog(); };
+            btnDiag = Theme.NewButton("Copiar diagnóstico", 502, 88, 160, 38, "ghost");
+            tip.SetToolTip(btnDiag, "Copia para a área de transferência um relatório (GPU, Windows, versões, estado do jogo e final dos logs)");
+            btnDiag.Click += delegate { CopyDiagnostics(); };
+
             cardOut = Theme.NewCard("Saída da instalação", 18, 140, 700, 300);
             cardOut.Padding = new Padding(12, 34, 12, 12);
             txtOut = new TextBox();
@@ -936,7 +1109,7 @@ namespace AnrFgManager
             lblVc.LinkBehavior = LinkBehavior.HoverUnderline;
             lblVc.LinkClicked += delegate { Process.Start("https://aka.ms/vs/17/release/vc_redist.x64.exe"); };
 
-            tabInstall.Controls.AddRange(new Control[] { lblProxy, cmbProxy, lblProxyHint, btnResetAll, cardOut, lblVc });
+            tabInstall.Controls.AddRange(new Control[] { lblProxy, cmbProxy, lblProxyHint, btnResetAll, btnRepair, btnProfiles, btnDiag, cardOut, lblVc });
         }
 
         private void BuildTabFg()
@@ -1202,42 +1375,57 @@ namespace AnrFgManager
 
         private void BuildTabLogs()
         {
-            Button btnLogFolder = Theme.NewButton("Abrir pasta dos logs", 18, 14, 170, 38, "ghost");
-            Button btnLogRefresh = Theme.NewButton("Atualizar", 196, 14, 100, 38, "ghost");
-            Button btnLogCopy = Theme.NewButton("Copiar", 304, 14, 90, 38, "ghost");
-            Button btnLogZip = Theme.NewButton("Reunir logs em .zip", 402, 14, 170, 38, "primary");
+            btnLogLive = Theme.NewButton("● Ao vivo", 18, 14, 112, 36, "primary");
+            btnLogStatic = Theme.NewButton("Arquivo", 138, 14, 96, 36, "ghost");
+            tip.SetToolTip(btnLogLive, "Acompanha o log em tempo real, enquanto o jogo roda");
+            tip.SetToolTip(btnLogStatic, "Mostra o arquivo de log como ele está (parado), sem atualizar");
+            btnLogLive.Click += delegate { SetLogMode(true); };
+            btnLogStatic.Click += delegate { SetLogMode(false); };
+
+            chkLogFollow = Theme.NewCheck("Seguir o fim", 250, 20);
+            chkLogFollow.Checked = true;
+
+            lblLogState = new Label();
+            lblLogState.AutoSize = false;
+            lblLogState.Size = new Size(360, 20);
+            lblLogState.Location = new Point(300, 22);
+            lblLogState.TextAlign = ContentAlignment.MiddleRight;
+            lblLogState.Font = Theme.FontSm;
+            lblLogState.ForeColor = Theme.Muted;
+
+            btnLogRefresh = Theme.NewButton("Atualizar", 0, 58, 90, 34, "ghost");
+            btnLogCopy = Theme.NewButton("Copiar", 0, 58, 80, 34, "ghost");
+            btnLogFolder = Theme.NewButton("Abrir pasta", 0, 58, 110, 34, "ghost");
+            btnLogZip = Theme.NewButton("Reunir .zip", 0, 58, 120, 34, "primary");
+            tip.SetToolTip(btnLogRefresh, "Relê a lista de logs e volta para o mais novo");
             tip.SetToolTip(btnLogZip, "Cria um .zip na Área de Trabalho com o nr_fg-*.log mais recente e o OptiScaler.log");
 
-            cmbLogFile = Theme.NewCombo(18, 62, 600);
+            cmbLogFile = Theme.NewCombo(18, 62, 300);
             cmbLogFile.SelectedIndexChanged += delegate
             {
-                string f = cmbLogFile.SelectedItem as string;
-                if (!string.IsNullOrEmpty(f) && File.Exists(f))
-                {
-                    try
-                    {
-                        using (FileStream fs = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                        using (StreamReader sr = new StreamReader(fs))
-                        {
-                            string all = sr.ReadToEnd();
-                            if (all.Length > 200000)
-                                all = "... (mostrando o final)\r\n" + all.Substring(all.Length - 200000);
-                            txtLog.Text = all;
-                            txtLog.SelectionStart = txtLog.Text.Length;
-                            txtLog.ScrollToCaret();
-                        }
-                    }
-                    catch (Exception ex) { txtLog.Text = "Não foi possível ler: " + ex.Message; }
-                }
+                if (logSuppress) return;
+                logFollowNewest = false;
+                LoadSelectedLog();
             };
 
-            cardLog = Theme.NewCard("", 18, 104, 700, 300);
+            txtLogFilter = Theme.NewInput(18, 106, 300, false);
+            txtLogFilter.SetCue("Filtrar linhas do log...");
+            cmbLogLevel = Theme.NewCombo(330, 106, 190);
+            cmbLogLevel.Items.AddRange(new object[] { "Todos os níveis", "Avisos e erros", "Só erros" });
+            cmbLogLevel.SelectedIndex = 0;
+            logFilterTimer = new System.Windows.Forms.Timer();
+            logFilterTimer.Interval = 350;
+            logFilterTimer.Tick += delegate { logFilterTimer.Stop(); if (!logSuppress) LoadSelectedLog(); };
+            txtLogFilter.TextChanged += delegate { logFilterTimer.Stop(); logFilterTimer.Start(); };
+            cmbLogLevel.SelectedIndexChanged += delegate { if (!logSuppress) LoadSelectedLog(); };
+
+            cardLog = Theme.NewCard("", 18, 150, 700, 280);
             cardLog.Padding = new Padding(10);
-            txtLog = new TextBox();
-            txtLog.Multiline = true;
+            txtLog = new RichTextBox();
             txtLog.ReadOnly = true;
-            txtLog.ScrollBars = ScrollBars.Both;
+            txtLog.ScrollBars = RichTextBoxScrollBars.Both;
             txtLog.WordWrap = false;
+            txtLog.DetectUrls = false;
             txtLog.BorderStyle = BorderStyle.None;
             txtLog.Dock = DockStyle.Fill;
             txtLog.Font = Theme.FontMonoSm;
@@ -1293,8 +1481,14 @@ namespace AnrFgManager
                 catch (Exception ex) { Theme.ShowMsg(this, "Erro ao criar .zip: " + ex.Message, "ANR FG Manager", false); }
             };
 
-            tabLogs.Controls.AddRange(new Control[] { btnLogFolder, btnLogRefresh, btnLogCopy, btnLogZip, cmbLogFile, cardLog });
+            tabLogs.Controls.AddRange(new Control[] {
+                btnLogLive, btnLogStatic, chkLogFollow, lblLogState, cmbLogFile,
+                btnLogRefresh, btnLogCopy, btnLogFolder, btnLogZip, cardLog, txtLogFilter, cmbLogLevel });
         }
+
+        private int curPage;
+
+        private static readonly int[] PageMinHeights = new int[] { 340, 390, 460, 380, 640, 360 };
 
         private void ShowPage(int idx)
         {
@@ -1304,8 +1498,11 @@ namespace AnrFgManager
                 navLabels[k].Tag = (k == idx) ? "active" : "";
                 navLabels[k].Invalidate();
             }
+            curPage = idx;
+            pages[idx].AutoScrollPosition = new Point(0, 0);
             LayoutPages();
             if (idx == 3 && recoDirty) UpdateReco();
+            UpdateLogTimer();
         }
 
         private void SetGen(int n)
@@ -1359,8 +1556,13 @@ namespace AnrFgManager
             string pillText = "";
             Color pillCol = Theme.Ok;
             SolidBrush pillBr = Theme.BrPillOk;
-            if (g.Status == "Instalado") { pillText = "INSTALADO"; }
-            else if (g.Status == "Outro OptiScaler") { pillText = "OPTISCALER"; pillCol = Theme.Warn; pillBr = Theme.BrPillWarn; }
+            if (g.Status == "Instalado")
+            {
+                if (g.Health == Health.Broken) { pillText = Loc.T("REPARAR"); pillCol = Theme.Err; pillBr = Theme.BrPillErr; }
+                else if (g.Health == Health.Outdated) { pillText = Loc.T("ATUALIZAR"); pillCol = Theme.Warn; pillBr = Theme.BrPillWarn; }
+                else pillText = Loc.T("INSTALADO");
+            }
+            else if (g.Status == "Outro OptiScaler") { pillText = Loc.T("OPTISCALER"); pillCol = Theme.Warn; pillBr = Theme.BrPillWarn; }
 
             int textRight = card.Right - 12;
             if (pillText.Length > 0)
@@ -1404,7 +1606,13 @@ namespace AnrFgManager
         {
             if (string.IsNullOrEmpty(g.ExeDir)) { g.Status = "sem .exe"; return; }
             string opti = Path.Combine(g.ExeDir, "OptiScaler");
-            if (File.Exists(Path.Combine(opti, "nr_fg_install.json"))) g.Status = "Instalado";
+            g.Health = "";
+            if (AnrInstaller.HasRecord(g.ExeDir))
+            {
+                g.Status = "Instalado";
+                string hd;
+                g.Health = Health.Check(g.ExeDir, out hd);
+            }
             else if (Directory.Exists(opti)) g.Status = "Outro OptiScaler";
             else g.Status = "Disponível";
         }
@@ -1418,7 +1626,7 @@ namespace AnrFgManager
         private string GetStoreKey()
         {
             string t = cmbStore.SelectedItem as string;
-            if (string.IsNullOrEmpty(t) || t.StartsWith("Todos")) return "";
+            if (string.IsNullOrEmpty(t) || cmbStore.SelectedIndex <= 0) return "";
             return Regex.Replace(t, @"\s*\(\d+\)$", "");
         }
 
@@ -1436,7 +1644,7 @@ namespace AnrFgManager
             List<string> keys = new List<string>(counts.Keys);
             keys.Sort(StringComparer.OrdinalIgnoreCase);
             List<string> want = new List<string>();
-            want.Add("Todos os launchers");
+            want.Add(Loc.T("Todos os launchers"));
             for (int i = 0; i < keys.Count; i++) want.Add(keys[i] + " (" + counts[keys[i]] + ")");
 
             if (want.Count == cmbStore.Items.Count)
@@ -1733,6 +1941,9 @@ namespace AnrFgManager
             btnInstall.Enabled = !actionBusy && s.Valid && !s.Foreign;
             btnUninstall.Enabled = !actionBusy && s.Installed;
             btnResetAll.Enabled = !actionBusy && s.Installed;
+            btnRepair.Enabled = !actionBusy && s.Installed;
+            btnProfiles.Enabled = !actionBusy;
+            btnDiag.Enabled = g.Length > 0;
             btnOpenGame.Enabled = s.Valid;
 
             if (g.Length == 0)
@@ -1774,6 +1985,7 @@ namespace AnrFgManager
             btnOptiRestore.Enabled = s.Installed && g.Length > 0 && File.Exists(Path.Combine(g, "OptiScaler.ini.anrbak"));
 
             if (s.Installed) { LoadFgIni(); LoadOptiIni(); }
+            RefreshFpsTab();
             UpdateHeader();
             RefreshLogs();
             recoDirty = true;
@@ -1820,31 +2032,301 @@ namespace AnrFgManager
             PackageStore.ExtractSingleFile(PackageStore.RelOptiIni, Path.Combine(GetGame(), "OptiScaler.ini"));
         }
 
+        // ---------------------------------------------------------------- logs (ao vivo e arquivo)
+        private void BuildLogTimer()
+        {
+            logTimer = new System.Windows.Forms.Timer();
+            logTimer.Interval = 700;
+            logTimer.Tick += delegate { LogTick(); };
+            VisibleChanged += delegate { UpdateLogTimer(); };
+            Resize += delegate { UpdateLogTimer(); };
+        }
+
+        private void UpdateLogTimer()
+        {
+            if (logTimer == null) return;
+            bool on = logLive && tabLogs != null && tabLogs.Visible && Visible && WindowState != FormWindowState.Minimized;
+            if (on) { if (!logTimer.Enabled) logTimer.Start(); }
+            else if (logTimer.Enabled) logTimer.Stop();
+        }
+
+        private void SetLogMode(bool live)
+        {
+            logLive = live;
+            btnLogLive.Tag = live ? "primary" : "ghost";
+            btnLogStatic.Tag = live ? "ghost" : "primary";
+            Theme.UpdateBtnColors(btnLogLive);
+            Theme.UpdateBtnColors(btnLogStatic);
+            chkLogFollow.Visible = live;
+            RefreshLogs();
+            UpdateLogTimer();
+        }
+
+        private string FindNewestNrLog()
+        {
+            string g = GetGame();
+            if (g.Length == 0) return null;
+            string d = AnrInstaller.GetDlssgDir(g);
+            if (!Directory.Exists(d)) return null;
+            FileInfo best = null;
+            try
+            {
+                FileInfo[] all = new DirectoryInfo(d).GetFiles("nr_fg-*.log");
+                for (int i = 0; i < all.Length; i++)
+                    if (best == null || all[i].LastWriteTimeUtc > best.LastWriteTimeUtc) best = all[i];
+            }
+            catch { }
+            return best != null ? best.FullName : null;
+        }
+
         private void RefreshLogs()
         {
-            cmbLogFile.Items.Clear();
-            txtLog.Clear();
             string g = GetGame();
-            if (g.Length == 0 || !Directory.Exists(g)) return;
-
-            List<string> files = new List<string>();
-            string d = AnrInstaller.GetDlssgDir(g);
-            if (Directory.Exists(d))
+            logFollowNewest = true;
+            logSuppress = true;
+            bool any = false;
+            try
             {
-                try
+                cmbLogFile.Items.Clear();
+                if (g.Length > 0 && Directory.Exists(g))
                 {
-                    FileInfo[] nrs = new DirectoryInfo(d).GetFiles("nr_fg-*.log");
-                    Array.Sort(nrs, delegate(FileInfo a, FileInfo b) { return b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc); });
-                    for (int i = 0; i < nrs.Length; i++) files.Add(nrs[i].FullName);
+                    List<string> files = new List<string>();
+                    string d = AnrInstaller.GetDlssgDir(g);
+                    if (Directory.Exists(d))
+                    {
+                        try
+                        {
+                            FileInfo[] nrs = new DirectoryInfo(d).GetFiles("nr_fg-*.log");
+                            Array.Sort(nrs, delegate(FileInfo a, FileInfo b) { return b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc); });
+                            for (int i = 0; i < nrs.Length; i++) files.Add(nrs[i].FullName);
+                        }
+                        catch { }
+                    }
+                    string ol = Path.Combine(g, "OptiScaler.log");
+                    if (File.Exists(ol)) files.Add(ol);
+                    for (int i = 0; i < files.Count; i++) cmbLogFile.Items.Add(files[i]);
+                    if (cmbLogFile.Items.Count > 0) { cmbLogFile.SelectedIndex = 0; any = true; }
                 }
-                catch { }
             }
-            string ol = Path.Combine(g, "OptiScaler.log");
-            if (File.Exists(ol)) files.Add(ol);
+            finally { logSuppress = false; }
 
-            for (int i = 0; i < files.Count; i++) cmbLogFile.Items.Add(files[i]);
-            if (cmbLogFile.Items.Count > 0) cmbLogFile.SelectedIndex = 0;
-            else txtLog.Text = "Nenhum log ainda. Abra o jogo com o DLSS Frame Generation ativado e volte aqui.";
+            if (!any)
+            {
+                logPath = "";
+                logPos = 0;
+                txtLog.Text = (g.Length == 0) ? "" : "Nenhum log ainda. Abra o jogo com o DLSS Frame Generation ativado e volte aqui.";
+                UpdateLogStateText();
+                return;
+            }
+            LoadSelectedLog();
+        }
+
+        private void LoadSelectedLog()
+        {
+            string f = cmbLogFile.SelectedItem as string;
+            logDec = Encoding.UTF8.GetDecoder();
+            logPos = 0;
+            logPartial = "";
+            txtLog.Clear();
+            if (string.IsNullOrEmpty(f) || !File.Exists(f))
+            {
+                logPath = "";
+                UpdateLogStateText();
+                return;
+            }
+            logPath = f;
+            try
+            {
+                FileInfo fi = new FileInfo(f);
+                long tail = logLive ? 200L * 1024 : 400L * 1024;
+                long start = (fi.Length > tail) ? fi.Length - tail : 0;
+                logPos = start;
+                if (start > 0) txtLog.Text = "... (mostrando o final do arquivo)\r\n";
+                ReadLogChunk();
+                if (!logLive) FlushLogPartial();
+                logLastGrow = fi.LastWriteTime;
+            }
+            catch (Exception ex) { txtLog.Text = "Não foi possível ler: " + ex.Message; }
+            UpdateLogStateText();
+        }
+
+        // le o que foi acrescentado ao arquivo desde a ultima leitura; true se havia texto novo
+        private bool ReadLogChunk()
+        {
+            using (FileStream fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                long len = fs.Length;
+                if (len < logPos)
+                {
+                    // o arquivo recomecou
+                    logPos = 0;
+                    logPartial = "";
+                    logDec = Encoding.UTF8.GetDecoder();
+                    txtLog.Clear();
+                }
+                if (len <= logPos) return false;
+                int want = (int)Math.Min(len - logPos, 512 * 1024);
+                byte[] buf = new byte[want];
+                fs.Seek(logPos, SeekOrigin.Begin);
+                int n = fs.Read(buf, 0, want);
+                if (n <= 0) return false;
+                logPos += n;
+                char[] chars = new char[n + 8];
+                int cn = logDec.GetChars(buf, 0, n, chars, 0);
+                AppendLog(new string(chars, 0, cn));
+                return true;
+            }
+        }
+
+        private static Color LogLineColor(string line, out int level)
+        {
+            string lo = line.ToLowerInvariant();
+            if (lo.IndexOf("[error", StringComparison.Ordinal) >= 0 || lo.IndexOf("[err]", StringComparison.Ordinal) >= 0 || lo.IndexOf("[fatal", StringComparison.Ordinal) >= 0)
+            { level = 2; return Theme.Err; }
+            if (lo.IndexOf("[warn", StringComparison.Ordinal) >= 0)
+            { level = 1; return Theme.Warn; }
+            if (lo.IndexOf("[debug", StringComparison.Ordinal) >= 0 || lo.IndexOf("[trace", StringComparison.Ordinal) >= 0)
+            { level = 0; return Theme.Muted; }
+            level = 0;
+            return Theme.ConsoleFg;
+        }
+
+        private void FlushLogPartial()
+        {
+            if (logPartial.Length == 0) return;
+            string rest = logPartial;
+            logPartial = "";
+            AppendLogLines(new string[] { rest });
+        }
+
+        private void AppendLogLines(string[] lines)
+        {
+            string filter = (txtLogFilter != null ? txtLogFilter.Text : "") ?? "";
+            filter = filter.Trim();
+            int minLevel = (cmbLogLevel != null && cmbLogLevel.SelectedIndex > 0) ? cmbLogLevel.SelectedIndex : 0;
+            StringBuilder run = new StringBuilder();
+            Color runColor = Theme.ConsoleFg;
+            bool have = false;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                int lvl;
+                Color c = LogLineColor(line, out lvl);
+                if (lvl < minLevel) continue;
+                if (filter.Length > 0 && line.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (have && c != runColor)
+                {
+                    WriteLogRun(run.ToString(), runColor);
+                    run.Length = 0;
+                }
+                runColor = c;
+                have = true;
+                run.Append(line).Append("\r\n");
+            }
+            if (have) WriteLogRun(run.ToString(), runColor);
+        }
+
+        private void WriteLogRun(string text, Color c)
+        {
+            txtLog.SelectionStart = txtLog.TextLength;
+            txtLog.SelectionLength = 0;
+            txtLog.SelectionColor = c;
+            txtLog.SelectedText = text;
+        }
+
+        private void AppendLog(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            string all = logPartial + text.Replace("\r\n", "\n");
+            int last = all.LastIndexOf('\n');
+            if (last < 0) { logPartial = all; return; }
+            logPartial = all.Substring(last + 1);
+            string[] lines = all.Substring(0, last).Split('\n');
+            AppendLogLines(lines);
+            if (txtLog.TextLength > 500000)
+            {
+                txtLog.Select(0, txtLog.TextLength - 350000);
+                txtLog.SelectedText = "";
+            }
+            if (chkLogFollow.Checked || !logLive)
+            {
+                txtLog.SelectionStart = txtLog.TextLength;
+                txtLog.ScrollToCaret();
+            }
+        }
+
+        // estado do FG, deduzido do log: se o nr_fg-*.log foi escrito ha pouco, o FG esta rodando
+        private void UpdateFgLive()
+        {
+            string text = "";
+            try
+            {
+                string g = GetGame();
+                if (detailMode && g.Length > 0)
+                {
+                    string nl = FindNewestNrLog();
+                    if (nl != null && (DateTime.Now - File.GetLastWriteTime(nl)).TotalSeconds < 20)
+                    {
+                        text = Loc.T("● FG ativo");
+                        string tail = DiagReport.Tail(nl, 48 * 1024, 600);
+                        MatchCollection mc = Regex.Matches(tail, @"MultiFrameCountMax\s+(\d+)");
+                        if (mc.Count > 0)
+                        {
+                            int n;
+                            if (int.TryParse(mc[mc.Count - 1].Groups[1].Value, out n)) text += Loc.T("  ·  até ") + (n + 1) + "X";
+                        }
+                    }
+                }
+            }
+            catch { text = ""; }
+            if (lblFgLive.Text != text) lblFgLive.Text = text;
+            bool vis = detailMode && text.Length > 0;
+            if (lblFgLive.Visible != vis) lblFgLive.Visible = vis;
+        }
+
+        private void LogTick()
+        {
+            if (!logLive) return;
+            try
+            {
+                if (logFollowNewest)
+                {
+                    string newest = FindNewestNrLog();
+                    if (newest != null && !string.Equals(newest, logPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        RefreshLogs();   // apareceu um log novo (nova sessao do jogo)
+                        return;
+                    }
+                }
+                if (logPath.Length > 0 && ReadLogChunk()) logLastGrow = DateTime.Now;
+            }
+            catch { }
+            UpdateLogStateText();
+        }
+
+        private void UpdateLogStateText()
+        {
+            if (lblLogState == null) return;
+            if (string.IsNullOrEmpty(logPath))
+            {
+                lblLogState.ForeColor = Theme.Muted;
+                lblLogState.Text = "";
+                return;
+            }
+            string name = Path.GetFileName(logPath);
+            if (logLive)
+            {
+                bool fresh = (DateTime.Now - logLastGrow).TotalSeconds < 6;
+                lblLogState.ForeColor = fresh ? Theme.Ok : Theme.Muted;
+                lblLogState.Text = (fresh ? "● ao vivo  ·  " : "● parado  ·  ") + name;
+            }
+            else
+            {
+                lblLogState.ForeColor = Theme.Muted;
+                DateTime t = DateTime.Now;
+                try { t = File.GetLastWriteTime(logPath); } catch { }
+                lblLogState.Text = "arquivo  ·  " + name + "  ·  " + t.ToString("dd/MM HH:mm:ss");
+            }
         }
 
         private void UpdateReco()
@@ -1932,6 +2414,7 @@ namespace AnrFgManager
             btnInstall.Enabled = false;
             btnUninstall.Enabled = false;
             btnResetAll.Enabled = false;
+            btnRepair.Enabled = false;
             txtOut.Clear();
             AppendOut(kind == "install" ? "> Instalando em " + g + " ..." : "> Desinstalando de " + g + " ...");
 
@@ -1941,7 +2424,7 @@ namespace AnrFgManager
                 try
                 {
                     if (kind == "install")
-                        AnrInstaller.Install(g, forcedProxy, AppendOut);
+                        InstallPreservingFps(g, forcedProxy, AppendOut);
                     else
                         AnrInstaller.Uninstall(g, AppendOut);
                 }
@@ -2023,62 +2506,210 @@ namespace AnrFgManager
 
         private void ShowSettingsDialog()
         {
-            using (Form f = Theme.NewDarkForm("Configurações", 690, 618))
+            using (Form f = Theme.NewSizableForm("Configurações", 700, 600, 640, 420))
             {
-                f.Controls.Add(Theme.NewLabel("Pastas de busca  (cada subpasta delas é tratada como um jogo)", 20, 16));
-                DarkListBox sdSearch = Theme.NewDarkList(20, 42, 540, 84);
+                bool closeAfter = false;
+                bool importRestart = false;
+                Panel body = Theme.NewScrollBody(f);
+                Panel bottom = Theme.AddBottom(f, 62);
+                Button bCancel = Theme.NewButton("Cancelar", bottom.Width - 20 - 96, 11, 96, 40, "ghost");
+                bCancel.DialogResult = DialogResult.Cancel;
+                bCancel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                Button bSave = Theme.NewButton("Salvar e atualizar", bottom.Width - 20 - 96 - 10 - 180, 11, 180, 40, "primary");
+                bSave.DialogResult = DialogResult.OK;
+                bSave.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                bottom.Controls.Add(bCancel);
+                bottom.Controls.Add(bSave);
+                f.CancelButton = bCancel;
+                int rw = body.ClientSize.Width;
+                AnchorStyles stretch = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                AnchorStyles right = AnchorStyles.Top | AnchorStyles.Right;
+
+                Panel r;
+                r = Theme.AddRow(body, 34); r.Controls.Add(Theme.NewLabel("Pastas de busca  (cada subpasta delas é tratada como um jogo)", 20, 12));
+                r = Theme.AddRow(body, 96);
+                DarkListBox sdSearch = Theme.NewDarkList(20, 2, rw - 40 - 116, 84);
+                sdSearch.Anchor = stretch;
                 for (int i = 0; i < settings.SearchFolders.Count; i++) sdSearch.Items.Add(settings.SearchFolders[i]);
-                Button bAdd1 = Theme.NewButton("Adicionar...", 570, 42, 100, 34, "ghost");
-                Button bDel1 = Theme.NewButton("Remover", 570, 82, 100, 34, "ghost");
+                Button bAdd1 = Theme.NewButton("Adicionar...", rw - 20 - 100, 2, 100, 34, "ghost"); bAdd1.Anchor = right;
+                Button bDel1 = Theme.NewButton("Remover", rw - 20 - 100, 42, 100, 34, "ghost"); bDel1.Anchor = right;
                 bAdd1.Click += delegate
                 {
                     string p = Theme.PickFolder(f, "Escolha uma pasta que contenha várias pastas de jogos (ex.: D:\\Jogos)");
                     if (!string.IsNullOrEmpty(p) && sdSearch.Items.IndexOf(p) < 0) sdSearch.Items.Add(p);
                 };
                 bDel1.Click += delegate { if (sdSearch.SelectedIndex >= 0) sdSearch.Items.RemoveAt(sdSearch.SelectedIndex); };
+                r.Controls.AddRange(new Control[] { sdSearch, bAdd1, bDel1 });
 
-                f.Controls.Add(Theme.NewLabel("Pastas excluídas  (nunca são procuradas nem mostradas, com tudo que há dentro)", 20, 142));
-                DarkListBox sdExclude = Theme.NewDarkList(20, 168, 540, 84);
+                r = Theme.AddRow(body, 34); r.Controls.Add(Theme.NewLabel("Pastas excluídas  (nunca são procuradas nem mostradas, com tudo que há dentro)", 20, 12));
+                r = Theme.AddRow(body, 96);
+                DarkListBox sdExclude = Theme.NewDarkList(20, 2, rw - 40 - 116, 84);
+                sdExclude.Anchor = stretch;
                 for (int i = 0; i < settings.ExcludePaths.Count; i++) sdExclude.Items.Add(settings.ExcludePaths[i]);
-                Button bAdd2 = Theme.NewButton("Adicionar...", 570, 168, 100, 34, "ghost");
-                Button bDel2 = Theme.NewButton("Remover", 570, 208, 100, 34, "ghost");
+                Button bAdd2 = Theme.NewButton("Adicionar...", rw - 20 - 100, 2, 100, 34, "ghost"); bAdd2.Anchor = right;
+                Button bDel2 = Theme.NewButton("Remover", rw - 20 - 100, 42, 100, 34, "ghost"); bDel2.Anchor = right;
                 bAdd2.Click += delegate
                 {
                     string p = Theme.PickFolder(f, "Escolha uma pasta para nunca procurar jogos nela");
                     if (!string.IsNullOrEmpty(p) && sdExclude.Items.IndexOf(p) < 0) sdExclude.Items.Add(p);
                 };
                 bDel2.Click += delegate { if (sdExclude.SelectedIndex >= 0) sdExclude.Items.RemoveAt(sdExclude.SelectedIndex); };
+                r.Controls.AddRange(new Control[] { sdExclude, bAdd2, bDel2 });
 
-                f.Controls.Add(Theme.NewLabel("Ignorar pastas cujo nome contenha  (separe por vírgula; vale para pastas comuns, Xbox e programas)", 20, 268));
-                RoundBox sdNames = Theme.NewInput(20, 294, 650, false);
+                r = Theme.AddRow(body, 34); r.Controls.Add(Theme.NewLabel("Ignorar pastas cujo nome contenha  (separe por vírgula; vale para pastas comuns, Xbox e programas)", 20, 12));
+                r = Theme.AddRow(body, 46);
+                RoundBox sdNames = Theme.NewInput(20, 4, rw - 40, false);
+                sdNames.Anchor = stretch;
                 sdNames.Text = settings.ExcludeNames ?? "";
+                r.Controls.Add(sdNames);
 
-                DarkCheck sdCommon = Theme.NewCheck("Procurar também em pastas chamadas Games e Jogos, na raiz dos discos", 18, 340);
+                DarkCheck sdCommon = Theme.NewCheck("Procurar também em pastas chamadas Games e Jogos, na raiz dos discos", 18, 3);
                 sdCommon.Checked = settings.ScanCommon;
-                DarkCheck sdTray = Theme.NewCheck("Minimizar para a bandeja ao iniciar um jogo pelo botão Jogar", 18, 368);
+                r = Theme.AddRow(body, 32); r.Controls.Add(sdCommon);
+                DarkCheck sdTray = Theme.NewCheck("Minimizar para a bandeja ao iniciar um jogo pelo botão Jogar", 18, 3);
                 sdTray.Checked = settings.TrayOnPlay;
-                DarkCheck sdBanner = Theme.NewCheck("Baixar banners dos jogos da Steam (usa a internet; o cache da Steam é usado primeiro)", 18, 396);
+                r = Theme.AddRow(body, 32); r.Controls.Add(sdTray);
+                DarkCheck sdBanner = Theme.NewCheck("Baixar banners dos jogos da Steam (usa a internet; o cache da Steam é usado primeiro)", 18, 3);
                 sdBanner.Checked = settings.DownloadBanners;
+                r = Theme.AddRow(body, 32); r.Controls.Add(sdBanner);
 
-                f.Controls.Add(Theme.NewLabel("Jogos ocultos  (para ocultar um: clique com o botão direito no jogo da lista)", 20, 436));
-                DarkListBox sdHidden = Theme.NewDarkList(20, 462, 540, 64);
+                DarkCheck sdAutoBanner = Theme.NewCheck("Procurar banner na internet quando o jogo não tiver (inclui os adicionados manualmente)", 18, 3);
+                sdAutoBanner.Checked = settings.AutoBanner;
+                r = Theme.AddRow(body, 32); r.Controls.Add(sdAutoBanner);
+                r = Theme.AddRow(body, 26);
+                r.Controls.Add(Theme.NewHint("Usa o SteamGridDB (com a chave abaixo), a loja da Steam e a Wikipédia. Só o nome do jogo é enviado.", 20, 2));
+                r = Theme.AddRow(body, 46);
+                RoundBox sdSgdb = Theme.NewInput(20, 4, rw - 40 - 130, false);
+                sdSgdb.Anchor = stretch;
+                sdSgdb.Text = settings.SteamGridDbKey ?? "";
+                sdSgdb.SetCue("Chave da API do SteamGridDB (opcional)");
+                LinkLabel lnkKey = new LinkLabel();
+                lnkKey.Text = "obter chave";
+                lnkKey.AutoSize = false;
+                lnkKey.Size = new Size(100, 22);
+                lnkKey.Location = new Point(rw - 20 - 100, 12);
+                lnkKey.Anchor = right;
+                lnkKey.TextAlign = ContentAlignment.MiddleRight;
+                lnkKey.LinkColor = Theme.Accent;
+                lnkKey.ActiveLinkColor = Theme.AccentHi;
+                lnkKey.VisitedLinkColor = Theme.Accent;
+                lnkKey.LinkBehavior = LinkBehavior.HoverUnderline;
+                lnkKey.LinkClicked += delegate { try { Process.Start("https://www.steamgriddb.com/profile/preferences/api"); } catch { } };
+                r.Controls.Add(sdSgdb);
+                r.Controls.Add(lnkKey);
+
+                DarkCheck sdCloseTray = Theme.NewCheck("Ao fechar a janela (X), manter o programa na bandeja em segundo plano", 18, 3);
+                sdCloseTray.Checked = settings.CloseToTray;
+                r = Theme.AddRow(body, 32); r.Controls.Add(sdCloseTray);
+                r = Theme.AddRow(body, 42);
+                Button bQuit = Theme.NewButton("Sair do programa agora", 20, 4, 220, 34, "ghost");
+                bQuit.Click += delegate { closeAfter = true; f.Close(); };
+                r.Controls.Add(bQuit);
+
+                DarkCheck sdStartup = Theme.NewCheck("Iniciar com o Windows (já na bandeja, em segundo plano)", 18, 3);
+                sdStartup.Checked = StartupReg.IsEnabled();
+                r = Theme.AddRow(body, 32); r.Controls.Add(sdStartup);
+
+                r = Theme.AddRow(body, 40); r.Controls.Add(Theme.NewLabel("Idioma da interface  (vale depois de reiniciar o programa)", 20, 16));
+                r = Theme.AddRow(body, 46);
+                DarkCombo sdLang = Theme.NewCombo(20, 4, 260);
+                sdLang.Items.AddRange(new object[] { "Automático (idioma do Windows)", "Português", "English" });
+                sdLang.SelectedIndex = (settings.Language == "pt") ? 1 : (settings.Language == "en" ? 2 : 0);
+                r.Controls.Add(sdLang);
+                r.Controls.Add(Theme.NewHint("Mensagens de erro e de andamento continuam em português.", 296, 10));
+
+                r = Theme.AddRow(body, 40); r.Controls.Add(Theme.NewLabel("Backup das configurações", 20, 16));
+                r = Theme.AddRow(body, 52);
+                Button bExp = Theme.NewButton("Exportar configurações...", 20, 6, 220, 36, "ghost");
+                Button bImp = Theme.NewButton("Importar configurações...", 250, 6, 220, 36, "ghost");
+                tip.SetToolTip(bExp, "Salva configurações, jogos manuais, jogos ocultos, perfis e banners num .zip (inclui a chave do SteamGridDB, se houver)");
+                bExp.Click += delegate
+                {
+                    using (SaveFileDialog d = new SaveFileDialog())
+                    {
+                        d.Title = "Exportar configurações";
+                        d.Filter = "Backup do ANR FG Manager (*.zip)|*.zip";
+                        d.FileName = "anr-fg-manager-config-" + DateTime.Now.ToString("yyyyMMdd") + ".zip";
+                        if (d.ShowDialog(f) != DialogResult.OK) return;
+                        try
+                        {
+                            settings.Save();
+                            int n = SettingsBackup.Export(d.FileName);
+                            Theme.ShowMsg(f, "Backup salvo (" + n + " arquivo(s)).\n\nAtenção: ele inclui a chave do SteamGridDB, se você cadastrou uma. Não publique o arquivo.", "ANR FG Manager", false);
+                        }
+                        catch (Exception ex) { Theme.ShowMsg(f, "Não foi possível exportar: " + ex.Message, "ANR FG Manager", false); }
+                    }
+                };
+                bImp.Click += delegate
+                {
+                    using (OpenFileDialog d = new OpenFileDialog())
+                    {
+                        d.Title = "Importar configurações";
+                        d.Filter = "Backup do ANR FG Manager (*.zip)|*.zip";
+                        if (d.ShowDialog(f) != DialogResult.OK) return;
+                        if (!Theme.ShowMsg(f, "Importar este backup? As configurações atuais serão substituídas e o programa reinicia.", "Confirmar", true)) return;
+                        try
+                        {
+                            int n = SettingsBackup.Import(d.FileName);
+                            if (n == 0) { Theme.ShowMsg(f, "Esse .zip não tem arquivos de configuração do programa.", "ANR FG Manager", false); return; }
+                            importRestart = true;
+                            f.Close();
+                        }
+                        catch (Exception ex) { Theme.ShowMsg(f, "Não foi possível importar: " + ex.Message, "ANR FG Manager", false); }
+                    }
+                };
+                r.Controls.Add(bExp);
+                r.Controls.Add(bImp);
+
+                r = Theme.AddRow(body, 40); r.Controls.Add(Theme.NewLabel("Atualizações  ·  canal e versões anteriores", 20, 16));
+                DarkCheck sdPrePkg = Theme.NewCheck("Incluir pré-lançamentos (pre-release) nas atualizações do pacote ANR FG", 18, 3);
+                sdPrePkg.Checked = settings.PackagePrerelease;
+                r = Theme.AddRow(body, 32); r.Controls.Add(sdPrePkg);
+                DarkCheck sdPreApp = Theme.NewCheck("Incluir pré-lançamentos (pre-release) nas atualizações do programa", 18, 3);
+                sdPreApp.Checked = settings.ProgramPrerelease;
+                r = Theme.AddRow(body, 32); r.Controls.Add(sdPreApp);
+                r = Theme.AddRow(body, 46);
+                RoundBox sdToken = Theme.NewInput(20, 4, rw - 40, false);
+                sdToken.Anchor = stretch;
+                sdToken.Text = settings.GithubToken ?? "";
+                sdToken.SetCue("Token do GitHub (opcional): evita o erro de limite de consultas, ex.: com VPN");
+                tip.SetToolTip(sdToken, "Crie em github.com/settings/tokens (token clássico, sem marcar nenhuma permissão). Sobe o limite de 60 para 5000 consultas por hora. Fica só neste PC (e no backup das configurações).");
+                r.Controls.Add(sdToken);
+                r = Theme.AddRow(body, 52);
+                Button bVerPkg = Theme.NewButton("Versões anteriores do pacote ANR FG...", 20, 6, 290, 36, "ghost");
+                Button bVerApp = Theme.NewButton("Versões anteriores do programa...", 320, 6, 260, 36, "ghost");
+                bVerPkg.Click += delegate { if (ShowVersionsDialog(f, true, sdPrePkg.Checked)) { closeAfter = true; f.Close(); } };
+                bVerApp.Click += delegate { if (ShowVersionsDialog(f, false, sdPreApp.Checked)) { closeAfter = true; f.Close(); } };
+                r.Controls.Add(bVerPkg);
+                r.Controls.Add(bVerApp);
+
+                r = Theme.AddRow(body, 40); r.Controls.Add(Theme.NewLabel("Jogos ocultos  (para ocultar um: clique com o botão direito no jogo da lista)", 20, 16));
+                r = Theme.AddRow(body, 78);
+                DarkListBox sdHidden = Theme.NewDarkList(20, 2, rw - 40 - 116, 66);
+                sdHidden.Anchor = stretch;
                 string[] curHid = AppSettings.ReadRawListFile(AppSettings.GetHiddenFile());
                 for (int i = 0; i < curHid.Length; i++) sdHidden.Items.Add(curHid[i]);
-                Button bRes = Theme.NewButton("Restaurar", 570, 462, 100, 34, "ghost");
+                Button bRes = Theme.NewButton("Restaurar", rw - 20 - 100, 2, 100, 34, "ghost"); bRes.Anchor = right;
                 bRes.Click += delegate { if (sdHidden.SelectedIndex >= 0) sdHidden.Items.RemoveAt(sdHidden.SelectedIndex); };
+                r.Controls.AddRange(new Control[] { sdHidden, bRes });
 
-                Button bSave = Theme.NewButton("Salvar e atualizar", 398, 564, 178, 40, "primary");
-                bSave.DialogResult = DialogResult.OK;
-                Button bCancel = Theme.NewButton("Cancelar", 584, 564, 86, 40, "ghost");
-                bCancel.DialogResult = DialogResult.Cancel;
-                f.CancelButton = bCancel;
+                f.Shown += delegate { Theme.FitFormHeight(f); };
+                Loc.Apply(f, tip);
 
-                f.Controls.AddRange(new Control[] {
-                    sdSearch, bAdd1, bDel1, sdExclude, bAdd2, bDel2, sdNames, sdCommon, sdTray, sdBanner, sdHidden, bRes, bSave, bCancel
-                });
-
-                if (f.ShowDialog(this) == DialogResult.OK)
+                DialogResult dlgResult = f.ShowDialog(this);
+                if (importRestart)
                 {
+                    try { Process.Start(Application.ExecutablePath, "/wait"); } catch { }
+                    ExitApp();
+                    return;
+                }
+                if (closeAfter) { ExitApp(); return; }
+                if (dlgResult == DialogResult.OK)
+                {
+                    StartupReg.Set(sdStartup.Checked);
+                    string newLang = (sdLang.SelectedIndex == 1) ? "pt" : (sdLang.SelectedIndex == 2 ? "en" : "auto");
+                    bool langChanged = !string.Equals(newLang, settings.Language ?? "auto", StringComparison.OrdinalIgnoreCase);
+                    settings.Language = newLang;
                     settings.SearchFolders.Clear();
                     for (int i = 0; i < sdSearch.Items.Count; i++) settings.SearchFolders.Add(Convert.ToString(sdSearch.Items[i]));
                     settings.ExcludePaths.Clear();
@@ -2087,6 +2718,13 @@ namespace AnrFgManager
                     settings.ScanCommon = sdCommon.Checked;
                     settings.TrayOnPlay = sdTray.Checked;
                     settings.DownloadBanners = sdBanner.Checked;
+                    settings.AutoBanner = sdAutoBanner.Checked;
+                    settings.SteamGridDbKey = (sdSgdb.Text ?? "").Trim();
+                    settings.CloseToTray = sdCloseTray.Checked;
+                    settings.PackagePrerelease = sdPrePkg.Checked;
+                    settings.GithubToken = (sdToken.Text ?? "").Trim();
+                    AppUpdater.Token = settings.GithubToken;
+                    settings.ProgramPrerelease = sdPreApp.Checked;
 
                     List<string> newHid = new List<string>();
                     for (int i = 0; i < sdHidden.Items.Count; i++) newHid.Add(Convert.ToString(sdHidden.Items[i]));
@@ -2096,8 +2734,219 @@ namespace AnrFgManager
 
                     settings.Save();
                     StartScan(true);
+                    if (langChanged)
+                        Theme.ShowMsg(this, "O idioma novo vale depois de reiniciar o programa (Configurações > Sair do programa agora, e abra de novo).", "ANR FG Manager", false);
                 }
             }
+        }
+
+        // lista as releases do repositorio e instala a escolhida (serve para voltar a uma versao anterior).
+        // Retorna true se o programa precisa fechar (a versao do proprio programa foi trocada).
+        private bool ShowVersionsDialog(IWin32Window owner, bool forPackage, bool includePre)
+        {
+            string repo = AppUpdater.NormalizeRepo(forPackage ? settings.PackageRepo : settings.GithubRepo);
+            if (repo == null) repo = forPackage ? AppUpdater.DefaultPackageRepo : AppUpdater.DefaultRepo;
+            bool closeApp = false;
+            using (Form f = Theme.NewSizableForm(forPackage ? "Versões do pacote ANR FG" : "Versões do programa", 640, 560, 560, 440))
+            {
+                Panel body = Theme.NewScrollBody(f);
+                Panel bottom = Theme.AddBottom(f, 58);
+                Button bClose = Theme.NewButton("Fechar", bottom.Width - 20 - 96, 10, 96, 36, "ghost");
+                bClose.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                bClose.DialogResult = DialogResult.Cancel;
+                Button bInstall = Theme.NewButton(forPackage ? "Instalar este pacote" : "Instalar esta versão", bottom.Width - 20 - 96 - 10 - 200, 10, 200, 36, "primary");
+                bInstall.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                bInstall.Enabled = false;
+                bottom.Controls.Add(bClose);
+                bottom.Controls.Add(bInstall);
+                f.CancelButton = bClose;
+                int rw = body.ClientSize.Width;
+
+                Panel r;
+                r = Theme.AddRow(body, 36);
+                Label h = Theme.NewLabel(forPackage ? "Pacote ANR FG  ·  versões publicadas" : "Programa  ·  versões publicadas", 20, 10);
+                h.Font = Theme.FontB;
+                r.Controls.Add(h);
+                r.Controls.Add(MakeReleasesLink(r, delegate { return repo; }));
+                r = Theme.AddRow(body, 28);
+                r.Controls.Add(Theme.NewHint("Escolha uma versão e instale. Serve para voltar a uma anterior se a mais nova der problema.", 20, 2));
+                r = Theme.AddRow(body, 34);
+                DarkCheck chkPre = Theme.NewCheck("Mostrar pré-lançamentos (pre-release)", 18, 4);
+                chkPre.Checked = includePre;
+                Label lblHidden = new Label();
+                lblHidden.AutoSize = false;
+                lblHidden.Size = new Size(240, 20);
+                lblHidden.Location = new Point(rw - 20 - 240, 8);
+                lblHidden.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                lblHidden.TextAlign = ContentAlignment.MiddleRight;
+                lblHidden.Font = Theme.FontSm;
+                lblHidden.ForeColor = Theme.Muted;
+                r.Controls.Add(chkPre);
+                r.Controls.Add(lblHidden);
+                r = Theme.AddRow(body, 212);
+                DarkListBox lb = Theme.NewDarkList(20, 4, rw - 40, 200);
+                lb.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                r.Controls.Add(lb);
+                r = Theme.AddRow(body, 0);
+                Label notes = new Label();
+                notes.Location = new Point(20, 0);
+                notes.Size = new Size(rw - 40, 70);
+                notes.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                notes.ForeColor = Theme.Muted;
+                r.Controls.Add(notes);
+                CollapseWithText(notes, r, 76, f);
+                r = Theme.AddRow(body, 0);
+                Label msg = new Label();
+                msg.Location = new Point(20, 0);
+                msg.Size = new Size(rw - 40, 52);
+                msg.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                msg.ForeColor = Theme.Muted;
+                r.Controls.Add(msg);
+                CollapseWithText(msg, r, 58, f);
+
+                List<ReleaseInfo> allRels = null;                  // tudo que o GitHub devolveu (sem rascunhos)
+                List<ReleaseInfo> rels = new List<ReleaseInfo>();   // o que esta na lista agora
+
+                Action populate = delegate
+                {
+                    lb.Items.Clear();
+                    rels.Clear();
+                    notes.Text = "";
+                    if (allRels == null) return;
+                    int hidden = 0;
+                    int curPkg = AppUpdater.ParsePackageNumber(PackageStore.PackageVersion);
+                    Version curApp = AppUpdater.ParseVersion(PackageStore.AppVersion);
+                    for (int i = 0; i < allRels.Count; i++)
+                    {
+                        ReleaseInfo x = allRels[i];
+                        if (x.Prerelease && !chkPre.Checked) { hidden++; continue; }
+                        rels.Add(x);
+                        string label = forPackage ? (x.PkgText.Length > 0 ? x.PkgText : x.Tag) : (x.VersionText.Length > 0 ? "v" + x.VersionText : x.Tag);
+                        DateTime dt;
+                        if (DateTime.TryParse(x.Published, out dt)) label += "   ·   " + dt.ToString("dd/MM/yyyy");
+                        if (x.Prerelease) label += "   ·   pré-lançamento";
+                        bool inUse = forPackage ? (x.PkgNumber > 0 && x.PkgNumber == curPkg) : (x.Ver != null && curApp != null && x.Ver == curApp);
+                        if (inUse) label += "   ←  em uso";
+                        bool hasFile = forPackage ? !string.IsNullOrEmpty(x.PkgUrl) : (!string.IsNullOrEmpty(x.ExeUrl) || !string.IsNullOrEmpty(x.SetupUrl) || !string.IsNullOrEmpty(x.LeanExeUrl) || !string.IsNullOrEmpty(x.LeanSetupUrl));
+                        if (!hasFile) label += "   (sem arquivo)";
+                        lb.Items.Add(label);
+                    }
+                    lblHidden.Text = (hidden > 0) ? hidden + " pré-lançamento(s) escondido(s)" : "";
+                    if (rels.Count == 0)
+                    {
+                        msg.ForeColor = Theme.Warn;
+                        msg.Text = (hidden > 0) ? "Só há pré-lançamentos: marque \"Mostrar pré-lançamentos\"." : "Nenhuma release encontrada.";
+                    }
+                    else msg.Text = "";
+                };
+                chkPre.CheckedChanged += delegate { populate(); };
+
+                f.Shown += delegate
+                {
+                    Theme.FitFormHeight(f);
+                    msg.ForeColor = Theme.Muted;
+                    msg.Text = "Consultando o GitHub...";
+                    Application.DoEvents();
+                    string err;
+                    allRels = AppUpdater.ListReleases(repo, true, out err);
+                    if (allRels == null) { msg.ForeColor = Theme.Err; msg.Text = err; return; }
+                    populate();
+                };
+
+                lb.SelectedIndexChanged += delegate
+                {
+                    ReleaseInfo x = (rels != null && lb.SelectedIndex >= 0 && lb.SelectedIndex < rels.Count) ? rels[lb.SelectedIndex] : null;
+                    notes.Text = (x != null) ? Shorten(x.Notes, 260) : "";
+                    bool hasFile = (x != null) && (forPackage ? !string.IsNullOrEmpty(x.PkgUrl) : (!string.IsNullOrEmpty(x.ExeUrl) || !string.IsNullOrEmpty(x.SetupUrl) || !string.IsNullOrEmpty(x.LeanExeUrl) || !string.IsNullOrEmpty(x.LeanSetupUrl)));
+                    bInstall.Enabled = hasFile;
+                };
+
+                bInstall.Click += delegate
+                {
+                    ReleaseInfo x = (rels != null && lb.SelectedIndex >= 0 && lb.SelectedIndex < rels.Count) ? rels[lb.SelectedIndex] : null;
+                    if (x == null) return;
+                    if (!forPackage)
+                    {
+                        if (ApplyRelease(f, x, msg)) { closeApp = true; f.Close(); }
+                        return;
+                    }
+                    int cur = AppUpdater.ParsePackageNumber(PackageStore.PackageVersion);
+                    bool older = (cur > 0 && x.PkgNumber > 0 && x.PkgNumber < cur);
+                    if (!Theme.ShowMsg(f,
+                        (older ? "Voltar para o pacote " : "Instalar o pacote ") + x.PkgText + "?\n\nO pacote atual será substituído pelo importado (dá para voltar ao embutido depois, em Atualizações).",
+                        "Confirmar", true)) return;
+                    string tmp = DownloadAsset(x.PkgUrl, ".zip", "o pacote " + x.PkgText, msg);
+                    if (tmp == null) return;
+                    string verr;
+                    try
+                    {
+                        if (!AppUpdater.VerifyDownload(tmp, x.PkgSha, false, out verr))
+                        {
+                            msg.ForeColor = Theme.Err;
+                            msg.Text = verr;
+                            return;
+                        }
+                        string oldV, newV;
+                        string err = PackageStore.ValidateAndImportZip(tmp, out oldV, out newV);
+                        if (!string.IsNullOrEmpty(err))
+                        {
+                            msg.ForeColor = Theme.Err;
+                            msg.Text = err;
+                            return;
+                        }
+                        lblSub.Text = "Apex Neural Rendering  " + PackageStore.PackageVersion;
+                        RefreshAllStatuses();
+                        pendingPackage = null;
+                        RefreshUpdateLink();
+                        msg.ForeColor = Theme.Ok;
+                        msg.Text = "Pacote importado: " + oldV + " → " + newV + ".";
+                        if (Theme.ShowMsg(f, "Pacote trocado. Reinstalar o ANR FG agora nos jogos que já o usam?", "Confirmar", true))
+                            UpdateAllInstalled(f);
+                    }
+                    catch (Exception ex)
+                    {
+                        msg.ForeColor = Theme.Err;
+                        msg.Text = "Erro ao importar: " + ex.Message;
+                    }
+                    finally { try { File.Delete(tmp); } catch { } }
+                };
+
+                f.ShowDialog(owner);
+            }
+            return closeApp;
+        }
+
+        // versao enxuta: sem pacote embutido, baixa o pacote oficial na primeira execucao
+        private void EnsurePackage()
+        {
+            if (PackageStore.HasPackage) return;
+            string repo = AppUpdater.NormalizeRepo(settings.PackageRepo);
+            if (repo == null) repo = AppUpdater.DefaultPackageRepo;
+            if (!Theme.ShowMsg(this,
+                "Esta é a versão enxuta: ela não traz o pacote ANR FG junto.\n\nBaixar agora o pacote mais recente de github.com/" + repo + "?",
+                "Pacote ANR FG", true)) return;
+            string err;
+            ReleaseInfo r = AppUpdater.CheckLatest(repo, settings.PackagePrerelease, out err);
+            if (r == null || string.IsNullOrEmpty(r.PkgUrl))
+            {
+                Theme.ShowMsg(this, "Não foi possível achar o pacote em " + repo + (string.IsNullOrEmpty(err) ? "." : ":\n" + err) +
+                    "\n\nVocê pode importar um .zip manualmente em Atualizações.", "ANR FG Manager", false);
+                return;
+            }
+            string tmp = DownloadAsset(r.PkgUrl, ".zip", "o pacote " + r.PkgText, lblScan);
+            if (tmp == null) return;
+            string verr;
+            if (!AppUpdater.VerifyDownload(tmp, r.PkgSha, false, out verr))
+            {
+                Theme.ShowMsg(this, verr, "ANR FG Manager", false);
+                return;
+            }
+            string oldV, newV;
+            string ierr = PackageStore.ValidateAndImportZip(tmp, out oldV, out newV);
+            if (!string.IsNullOrEmpty(ierr)) { Theme.ShowMsg(this, ierr, "ANR FG Manager", false); return; }
+            lblSub.Text = "Apex Neural Rendering  " + PackageStore.PackageVersion;
+            lblScan.Text = "Pacote " + PackageStore.PackageVersion + " baixado.";
+            RefreshAllStatuses();
         }
 
         private void UpdateAllInstalled(IWin32Window owner)
@@ -2113,10 +2962,105 @@ namespace AnrFgManager
                 Theme.ShowMsg(owner, "Nenhum jogo da lista tem o ANR FG instalado.", "ANR FG Manager", false);
                 return;
             }
-            if (!Theme.ShowMsg(owner,
-                "Atualizar o ANR FG em " + targets.Count + " jogo(s) com o pacote atual (" + PackageStore.PackageVersion + ")?",
-                "Confirmar", true))
+            UpdateGames(owner, targets, "Atualizar o ANR FG em " + targets.Count + " jogo(s) com o pacote atual (" + PackageStore.PackageVersion + ")?");
+        }
+
+        // so os jogos marcados como "pacote desatualizado" (ou com arquivos faltando)
+        private void UpdateOutdated(IWin32Window owner)
+        {
+            RefreshAllStatuses();
+            List<GameInfo> targets = new List<GameInfo>();
+            for (int i = 0; i < dgGames.Count; i++)
+            {
+                GameInfo g = dgGames[i];
+                if (g.Status == "Instalado" && !string.IsNullOrEmpty(g.ExeDir) && (g.Health == Health.Outdated || g.Health == Health.Broken))
+                    targets.Add(g);
+            }
+            if (targets.Count == 0)
+            {
+                Theme.ShowMsg(owner, "Nenhum jogo está desatualizado ou com arquivos faltando.", "ANR FG Manager", false);
                 return;
+            }
+            UpdateGames(owner, targets, "Atualizar/reparar " + targets.Count + " jogo(s) com o pacote atual (" + PackageStore.PackageVersion + ")?");
+        }
+
+        // recalcula o selo (reparar / desatualizado) de todos os jogos, ex.: depois de trocar o pacote
+        private void RefreshAllStatuses()
+        {
+            for (int i = 0; i < dgGames.Count; i++) UpdateGameStatus(dgGames[i]);
+            RenderGameList();
+        }
+
+        private List<GameInfo> SelectedGames()
+        {
+            List<GameInfo> l = new List<GameInfo>();
+            for (int i = 0; i < lvGames.SelectedItems.Count; i++)
+            {
+                GameInfo g = lvGames.SelectedItems[i].Tag as GameInfo;
+                if (g != null && !string.IsNullOrEmpty(g.ExeDir)) l.Add(g);
+            }
+            return l;
+        }
+
+        private void BatchInstall(List<GameInfo> sel)
+        {
+            List<GameInfo> targets = new List<GameInfo>();
+            int foreign = 0;
+            for (int i = 0; i < sel.Count; i++)
+            {
+                if (sel[i].Status == "Outro OptiScaler") foreign++;
+                else targets.Add(sel[i]);
+            }
+            if (targets.Count == 0)
+            {
+                Theme.ShowMsg(this, "Nenhum dos jogos selecionados pode receber a instalação" + (foreign > 0 ? " (há outro OptiScaler neles)." : "."), "ANR FG Manager", false);
+                return;
+            }
+            UpdateGames(this, targets, "Instalar/atualizar o ANR FG em " + targets.Count + " jogo(s)?" +
+                (foreign > 0 ? "\n\n" + foreign + " jogo(s) com outro OptiScaler serão ignorados." : ""));
+        }
+
+        private void BatchUninstall(List<GameInfo> sel)
+        {
+            List<GameInfo> targets = new List<GameInfo>();
+            for (int i = 0; i < sel.Count; i++) if (sel[i].Status == "Instalado") targets.Add(sel[i]);
+            if (targets.Count == 0)
+            {
+                Theme.ShowMsg(this, "Nenhum dos jogos selecionados tem o ANR FG instalado.", "ANR FG Manager", false);
+                return;
+            }
+            if (!Theme.ShowMsg(this, "Desinstalar o ANR FG de " + targets.Count + " jogo(s)?\n\nOs arquivos originais do jogo são restaurados.", "Confirmar", true)) return;
+            List<string> fail = new List<string>();
+            Cursor = Cursors.WaitCursor;
+            try
+            {
+                txtOut.Clear();
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    GameInfo g = targets[i];
+                    lblScan.Text = "Desinstalando " + (i + 1) + " de " + targets.Count + ": " + g.Name;
+                    Application.DoEvents();
+                    AppendOut("> " + g.Name);
+                    try { AnrInstaller.Uninstall(g.ExeDir, AppendOut); }
+                    catch (Exception ex) { fail.Add(g.Name); AppendOut("[ERRO] " + ex.Message); }
+                    UpdateGameStatus(g);
+                }
+            }
+            finally { Cursor = Cursors.Default; }
+            RenderGameList();
+            UpdateStatus();
+            if (fail.Count == 0) Theme.ShowMsg(this, "Pronto: ANR FG removido de " + targets.Count + " jogo(s).", "ANR FG Manager", false);
+            else Theme.ShowMsg(this, "Removido de " + (targets.Count - fail.Count) + " jogo(s). Falhou em:\n" + string.Join("\n", fail.ToArray()) + "\n\nVeja os detalhes na aba Instalação.", "ANR FG Manager", false);
+        }
+
+        private void UpdateGames(IWin32Window owner, List<GameInfo> targets, string question)
+        {
+            if (!PackageStore.HasPackage)
+            {
+                Theme.ShowMsg(owner, "Nenhum pacote ANR FG disponível. Baixe um em Atualizações.", "ANR FG Manager", false);
+                return;
+            }
+            if (!Theme.ShowMsg(owner, question, "Confirmar", true)) return;
 
             List<string> fail = new List<string>();
             Cursor = Cursors.WaitCursor;
@@ -2126,10 +3070,10 @@ namespace AnrFgManager
                 for (int i = 0; i < targets.Count; i++)
                 {
                     GameInfo g = targets[i];
-                    lblScan.Text = "Atualizando " + (i + 1) + " de " + targets.Count + ": " + g.Name;
+                    lblScan.Text = "Instalando " + (i + 1) + " de " + targets.Count + ": " + g.Name;
                     Application.DoEvents();
                     AppendOut("> " + g.Name);
-                    try { AnrInstaller.Install(g.ExeDir, null, AppendOut); }
+                    try { InstallPreservingFps(g.ExeDir, null, AppendOut); }
                     catch (Exception ex)
                     {
                         fail.Add(g.Name);
@@ -2143,16 +3087,205 @@ namespace AnrFgManager
             RenderGameList();
             UpdateStatus();
             if (fail.Count == 0)
-                Theme.ShowMsg(owner, "Pronto: ANR FG atualizado em " + targets.Count + " jogo(s).", "ANR FG Manager", false);
+                Theme.ShowMsg(owner, "Pronto: ANR FG instalado/atualizado em " + targets.Count + " jogo(s).", "ANR FG Manager", false);
             else
-                Theme.ShowMsg(owner, "Atualizado em " + (targets.Count - fail.Count) + " jogo(s). Falhou em:\n" +
+                Theme.ShowMsg(owner, "Concluído em " + (targets.Count - fail.Count) + " jogo(s). Falhou em:\n" +
                     string.Join("\n", fail.ToArray()) + "\n\nVeja os detalhes na aba Instalação.", "ANR FG Manager", false);
+        }
+
+        // ---------------------------------------------------------------- reparo, diagnostico, perfis
+        private void RepairInstall()
+        {
+            string dir = GetGame();
+            GameState st = AnrInstaller.GetGameState(dir);
+            if (!st.Installed) { Theme.ShowMsg(this, "O ANR FG não está instalado neste jogo.", "ANR FG Manager", false); return; }
+            string detail;
+            string h = Health.Check(dir, out detail);
+            string q = (h == Health.Broken ? detail + "\n\n" : "Os arquivos parecem todos presentes.\n\n") +
+                "Reinstalar os arquivos do ANR FG neste jogo, mantendo o OptiScaler.ini e o nr_fg.ini atuais?";
+            if (!Theme.ShowMsg(this, q, "Confirmar", true)) return;
+            string ini = Path.Combine(dir, "OptiScaler.ini");
+            byte[] iniBytes = null;
+            try { if (File.Exists(ini)) iniBytes = File.ReadAllBytes(ini); } catch { }
+            txtOut.Clear();
+            try
+            {
+                InstallPreservingFps(dir, null, AppendOut);
+                // so devolve o ini antigo se ele ainda aponta para a pasta do produto do pacote atual
+                if (iniBytes != null)
+                {
+                    string oldIni = Encoding.UTF8.GetString(iniBytes);
+                    Match fm = Regex.Match(oldIni, @"^[ \t]*FGNvngxReplacement[ \t]*=[ \t]*(.*?)[ \t]*$", RegexOptions.Multiline);
+                    string target = fm.Success ? fm.Groups[1].Value.Trim() : "";
+                    if (string.Equals(target, PackageStore.ProductDir, StringComparison.OrdinalIgnoreCase) || target.Length == 0)
+                    {
+                        File.WriteAllBytes(ini, iniBytes);
+                        AppendOut("OptiScaler.ini anterior mantido.");
+                    }
+                    else AppendOut("OptiScaler.ini do pacote atual mantido (o anterior apontava para outra versão do pacote).");
+                }
+                AppendOut("[OK] Instalação reparada.");
+            }
+            catch (Exception ex) { AppendOut("[ERRO] " + ex.Message); }
+            RefreshGameRow(dir);
+            LoadFgIni();
+            LoadOptiIni();
+            UpdateStatus();
+        }
+
+        private void CopyDiagnostics()
+        {
+            string dir = GetGame();
+            try
+            {
+                string text = DiagReport.Build(GetCurrentGame(), dir);
+                Clipboard.SetText(text);
+                AppendOut("[OK] Diagnóstico copiado para a área de transferência (" + text.Length + " caracteres). Contém caminhos de pastas do seu PC; revise antes de publicar.");
+                Theme.ShowMsg(this, "Diagnóstico copiado. Cole (Ctrl+V) onde precisar.\n\nEle contém caminhos de pastas do seu PC; revise antes de publicar.", "ANR FG Manager", false);
+            }
+            catch (Exception ex) { Theme.ShowMsg(this, "Não foi possível copiar: " + ex.Message, "ANR FG Manager", false); }
+        }
+
+        private int ApplyProfileToDirs(ProfileDef p, List<string> dirs, out List<string> failed)
+        {
+            failed = new List<string>();
+            int ok = 0;
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < dirs.Count; i++)
+            {
+                string d = (dirs[i] ?? "").TrimEnd('\\');
+                if (d.Length == 0 || !seen.Add(d)) continue;
+                try { Profiles.Apply(p, d); ok++; }
+                catch (Exception ex) { failed.Add(d + " (" + ex.Message + ")"); }
+            }
+            return ok;
+        }
+
+        private void ShowProfilesDialog()
+        {
+            using (Form f = Theme.NewSizableForm("Perfis de configuração", 680, 560, 620, 480))
+            {
+                Panel body = Theme.NewScrollBody(f);
+                Panel bottom = Theme.AddBottom(f, 58);
+                Button bClose = Theme.NewButton("Fechar", bottom.Width - 20 - 96, 10, 96, 36, "ghost");
+                bClose.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                bClose.DialogResult = DialogResult.Cancel;
+                bottom.Controls.Add(bClose);
+                f.CancelButton = bClose;
+                int rw = body.ClientSize.Width;
+                AnchorStyles stretch = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+
+                List<ProfileDef> defs = new List<ProfileDef>();
+                DarkListBox lb = Theme.NewDarkList(20, 2, rw - 40, 160);
+                lb.Anchor = stretch;
+                Label desc = new Label();
+                desc.AutoSize = false;
+                desc.Location = new Point(20, 2);
+                desc.Size = new Size(rw - 40, 44);
+                desc.Anchor = stretch;
+                desc.ForeColor = Theme.Muted;
+                Label msg = new Label();
+                msg.AutoSize = false;
+                msg.Location = new Point(20, 2);
+                msg.Size = new Size(rw - 40, 60);
+                msg.Anchor = stretch;
+                msg.ForeColor = Theme.Muted;
+
+                Action reload = delegate
+                {
+                    int keep = lb.SelectedIndex;
+                    defs = Profiles.All(settings);
+                    lb.Items.Clear();
+                    for (int i = 0; i < defs.Count; i++) lb.Items.Add(defs[i].Name + (defs[i].Builtin ? "   (pronto)" : "   (seu)"));
+                    if (lb.Items.Count > 0) lb.SelectedIndex = Math.Max(0, Math.Min(keep, lb.Items.Count - 1));
+                };
+                lb.SelectedIndexChanged += delegate
+                {
+                    desc.Text = (lb.SelectedIndex >= 0 && lb.SelectedIndex < defs.Count) ? defs[lb.SelectedIndex].Description : "";
+                };
+
+                Button bThis = Theme.NewButton("Aplicar a este jogo", 20, 4, 190, 36, "primary");
+                Button bSel = Theme.NewButton("Aos selecionados", 218, 4, 170, 36, "ghost");
+                Button bAllI = Theme.NewButton("A todos os instalados", 396, 4, 200, 36, "ghost");
+                Button bSave = Theme.NewButton("Salvar a configuração atual como perfil...", 20, 4, 340, 36, "ghost");
+                Button bDel = Theme.NewButton("Excluir perfil", 368, 4, 150, 36, "ghost");
+
+                Action<List<string>, string> applyTo = delegate(List<string> dirs, string what)
+                {
+                    if (lb.SelectedIndex < 0 || lb.SelectedIndex >= defs.Count) return;
+                    ProfileDef p = defs[lb.SelectedIndex];
+                    if (dirs.Count == 0) { msg.ForeColor = Theme.Warn; msg.Text = "Nenhum jogo com o ANR FG instalado " + what + "."; return; }
+                    List<string> failed;
+                    int ok = ApplyProfileToDirs(p, dirs, out failed);
+                    if (failed.Count == 0) { msg.ForeColor = Theme.Ok; msg.Text = "Perfil \"" + p.Name + "\" aplicado em " + ok + " jogo(s). Reinicie o jogo para valer."; }
+                    else { msg.ForeColor = Theme.Err; msg.Text = "Aplicado em " + ok + " jogo(s). Falhou em: " + string.Join("; ", failed.ToArray()); }
+                    LoadFgIni();
+                    LoadOptiIni();
+                };
+                bThis.Click += delegate
+                {
+                    List<string> l = new List<string>();
+                    string g = GetGame();
+                    if (g.Length > 0 && AnrInstaller.GetGameState(g).Installed) l.Add(g);
+                    applyTo(l, "neste jogo");
+                };
+                bSel.Click += delegate
+                {
+                    List<string> l = new List<string>();
+                    List<GameInfo> sg = SelectedGames();
+                    for (int i = 0; i < sg.Count; i++) if (sg[i].Status == "Instalado") l.Add(sg[i].ExeDir);
+                    applyTo(l, "entre os selecionados");
+                };
+                bAllI.Click += delegate
+                {
+                    List<string> l = new List<string>();
+                    for (int i = 0; i < dgGames.Count; i++) if (dgGames[i].Status == "Instalado" && !string.IsNullOrEmpty(dgGames[i].ExeDir)) l.Add(dgGames[i].ExeDir);
+                    if (l.Count > 1 && !Theme.ShowMsg(f, "Aplicar o perfil em " + l.Count + " jogos?", "Confirmar", true)) return;
+                    applyTo(l, "na lista");
+                };
+                bSave.Click += delegate
+                {
+                    string g = GetGame();
+                    if (g.Length == 0 || !AnrInstaller.GetGameState(g).Installed) { msg.ForeColor = Theme.Warn; msg.Text = "Selecione um jogo com o ANR FG instalado para copiar a configuração dele."; return; }
+                    string name = Theme.Prompt(f, "Salvar perfil", "Nome do perfil (a configuração do jogo atual será copiada)", "Salvar", "");
+                    if (string.IsNullOrEmpty(name)) return;
+                    for (int i = 0; i < defs.Count; i++)
+                        if (defs[i].Builtin && string.Equals(defs[i].Name, name, StringComparison.OrdinalIgnoreCase)) { msg.ForeColor = Theme.Err; msg.Text = "Esse nome é de um perfil pronto. Escolha outro."; return; }
+                    settings.Profiles[name] = Profiles.Capture(g);
+                    settings.Save();
+                    reload();
+                    msg.ForeColor = Theme.Ok;
+                    msg.Text = "Perfil \"" + name + "\" salvo.";
+                };
+                bDel.Click += delegate
+                {
+                    if (lb.SelectedIndex < 0 || lb.SelectedIndex >= defs.Count) return;
+                    ProfileDef p = defs[lb.SelectedIndex];
+                    if (p.Builtin) { msg.ForeColor = Theme.Warn; msg.Text = "Os perfis prontos não podem ser excluídos."; return; }
+                    if (!Theme.ShowMsg(f, "Excluir o perfil \"" + p.Name + "\"?", "Confirmar", true)) return;
+                    settings.Profiles.Remove(p.Name);
+                    settings.Save();
+                    reload();
+                };
+
+                Panel r;
+                r = Theme.AddRow(body, 36); r.Controls.Add(Theme.NewLabel("Perfis  ·  ajustam multiplicador, path e overlay de uma vez", 20, 10));
+                r = Theme.AddRow(body, 170); r.Controls.Add(lb);
+                r = Theme.AddRow(body, 50); r.Controls.Add(desc);
+                r = Theme.AddRow(body, 46); r.Controls.AddRange(new Control[] { bThis, bSel, bAllI });
+                r = Theme.AddRow(body, 46); r.Controls.AddRange(new Control[] { bSave, bDel });
+                r = Theme.AddRow(body, 66); r.Controls.Add(msg);
+                reload();
+                Loc.Apply(f, tip);
+                f.ShowDialog(this);
+            }
         }
 
         private static string Shorten(string s, int n)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            s = s.Replace("\r", " ").Replace("\n", " ").Trim();
+            s = Regex.Replace(s, @"[#*`_>\[\]]+", " ");
+            s = Regex.Replace(s, @"\s+", " ").Trim();
             return s.Length > n ? s.Substring(0, n) + "…" : s;
         }
 
@@ -2171,12 +3304,12 @@ namespace AnrFgManager
                 ReleaseInfo app = null;
                 if (pkgRepo != null)
                 {
-                    ReleaseInfo r1 = AppUpdater.CheckLatest(pkgRepo, out err);
+                    ReleaseInfo r1 = AppUpdater.CheckLatest(pkgRepo, settings.PackagePrerelease, out err);
                     if (r1 != null && AppUpdater.IsPackageNewer(r1, PackageStore.PackageVersion)) pkg = r1;
                 }
                 if (appRepo != null)
                 {
-                    ReleaseInfo r2 = AppUpdater.CheckLatest(appRepo, out err);
+                    ReleaseInfo r2 = AppUpdater.CheckLatest(appRepo, settings.ProgramPrerelease, out err);
                     if (r2 != null && AppUpdater.IsNewer(r2)) app = r2;
                 }
                 if (pkg != null || app != null)
@@ -2251,7 +3384,11 @@ namespace AnrFgManager
         private bool ApplyRelease(IWin32Window owner, ReleaseInfo r, Label status)
         {
             string url; string sha; bool swap;
-            if (!string.IsNullOrEmpty(r.ExeUrl)) { url = r.ExeUrl; sha = r.ExeSha; swap = true; }
+            // a versao enxuta se atualiza para a enxuta (a completa traria o pacote embutido de volta)
+            bool lean = !PackageStore.HasEmbedded;
+            if (lean && !string.IsNullOrEmpty(r.LeanExeUrl)) { url = r.LeanExeUrl; sha = r.LeanExeSha; swap = true; }
+            else if (lean && !string.IsNullOrEmpty(r.LeanSetupUrl)) { url = r.LeanSetupUrl; sha = r.LeanSetupSha; swap = false; }
+            else if (!string.IsNullOrEmpty(r.ExeUrl)) { url = r.ExeUrl; sha = r.ExeSha; swap = true; }
             else if (!string.IsNullOrEmpty(r.SetupUrl)) { url = r.SetupUrl; sha = r.SetupSha; swap = false; }
             else
             {
@@ -2259,9 +3396,10 @@ namespace AnrFgManager
                 status.Text = "A release " + r.Tag + " não tem um .exe anexado (anexe ANR-FG-Manager.exe e/ou o Setup).";
                 return false;
             }
+            bool newer = AppUpdater.IsNewer(r);
             if (!Theme.ShowMsg(owner,
-                "Baixar e instalar a versão " + r.VersionText + " do programa?\n\nO programa será fechado e reaberto automaticamente.",
-                "Atualizar", true))
+                (newer ? "Baixar e instalar a versão " : "Voltar para a versão ") + r.VersionText + " do programa?\n\nO programa será fechado e reaberto automaticamente.",
+                newer ? "Atualizar" : "Voltar versão", true))
                 return false;
 
             string tmp = DownloadAsset(url, ".exe", "a versão " + r.VersionText, status);
@@ -2295,12 +3433,144 @@ namespace AnrFgManager
             return true;
         }
 
+        // ---- linhas que encolhem quando nao ha o que mostrar (a janela nao fica com buracos)
+        private static void CollapseWithText(Label lbl, Panel row, int h, Form f)
+        {
+            row.Height = string.IsNullOrEmpty(lbl.Text) ? 0 : h;
+            lbl.TextChanged += delegate
+            {
+                row.Height = string.IsNullOrEmpty(lbl.Text) ? 0 : h;
+                Theme.FitFormHeight(f);
+            };
+        }
+
+        private static void CollapseWithVisible(Control ctl, Panel row, int h, Form f)
+        {
+            row.Height = 0;
+            ctl.VisibleChanged += delegate
+            {
+                row.Height = ctl.Visible ? h : 0;
+                Theme.FitFormHeight(f);
+            };
+        }
+
+        private static LinkLabel MakeReleasesLink(Panel row, Func<string> repoGetter)
+        {
+            LinkLabel l = new LinkLabel();
+            l.Text = "abrir releases";
+            l.AutoSize = false;
+            l.Size = new Size(110, 18);
+            l.TextAlign = ContentAlignment.MiddleRight;
+            l.Location = new Point(row.Width - 20 - 110, 9);
+            l.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            l.Font = Theme.FontSm;
+            l.LinkColor = Theme.Accent;
+            l.ActiveLinkColor = Theme.AccentHi;
+            l.VisitedLinkColor = Theme.Accent;
+            l.LinkBehavior = LinkBehavior.HoverUnderline;
+            l.LinkClicked += delegate
+            {
+                string repo = AppUpdater.NormalizeRepo(repoGetter());
+                if (repo != null)
+                {
+                    try { Process.Start("https://github.com/" + repo + "/releases"); } catch { }
+                }
+            };
+            return l;
+        }
+
         private void ShowUpdatesDialog()
         {
             bool restartAfter = false;
-            using (Form f = Theme.NewDarkForm("Atualizações", 640, 706))
+            using (Form f = Theme.NewSizableForm("Atualizações", 680, 480, 600, 360))
             {
-                Label lblInfo = Theme.NewLabel("", 20, 16);
+                Panel body = Theme.NewScrollBody(f);
+                Panel bottom = Theme.AddBottom(f, 58);
+                Button bClose = Theme.NewButton("Fechar", bottom.Width - 20 - 96, 10, 96, 36, "ghost");
+                bClose.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                bClose.DialogResult = DialogResult.Cancel;
+                bottom.Controls.Add(bClose);
+                f.CancelButton = bClose;
+                int rw = body.ClientSize.Width;
+
+                // ---------------- controles
+                Label lblInfo = Theme.NewLabel("", 20, 12);
+
+                Label hA = Theme.NewLabel("Pacote ANR FG  ·  atualizações pelo GitHub", 20, 8); hA.Font = Theme.FontB;
+                Label hintA = Theme.NewHint("Repositório oficial das releases do ANR FG (padrão: apex-compute/ANR).", 20, 2);
+                RoundBox udPkgRepo = Theme.NewInput(20, 6, rw - 40 - 170, false);
+                udPkgRepo.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                udPkgRepo.Text = string.IsNullOrEmpty(settings.PackageRepo) ? AppUpdater.DefaultPackageRepo : settings.PackageRepo;
+                Button bCheckPkg = Theme.NewButton("Verificar agora", rw - 20 - 160, 6, 160, 34, "primary");
+                bCheckPkg.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                Label relPkg = new Label();
+                relPkg.Location = new Point(20, 0);
+                relPkg.Size = new Size(rw - 40, 52);
+                relPkg.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                relPkg.ForeColor = Theme.Muted;
+                Button bApplyPkg = Theme.NewButton("Baixar e importar", 20, 4, 190, 36, "primary");
+                bApplyPkg.Visible = false;
+
+                Label hB = Theme.NewLabel("Programa (ANR FG Manager)  ·  atualizações pelo GitHub", 20, 8); hB.Font = Theme.FontB;
+                Label hintB = Theme.NewHint("Releases do próprio programa (padrão: MrFrame20/Mr.Frame-anr-fg-manager).", 20, 2);
+                RoundBox udRepo = Theme.NewInput(20, 6, rw - 40 - 170, false);
+                udRepo.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                udRepo.Text = string.IsNullOrEmpty(settings.GithubRepo) ? AppUpdater.DefaultRepo : settings.GithubRepo;
+                Button bCheck = Theme.NewButton("Verificar", rw - 20 - 160, 6, 160, 34, "ghost");
+                bCheck.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                Label relInfo = new Label();
+                relInfo.Location = new Point(20, 0);
+                relInfo.Size = new Size(rw - 40, 44);
+                relInfo.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                relInfo.ForeColor = Theme.Muted;
+                Button bApply = Theme.NewButton("Atualizar o programa", 20, 4, 200, 36, "primary");
+                bApply.Visible = false;
+
+                DarkCheck udAuto = Theme.NewCheck("Verificar atualizações ao abrir o programa", 18, 6);
+                udAuto.Checked = settings.CheckOnStart;
+
+                Label h1 = Theme.NewLabel("Importar pacote manualmente", 20, 8); h1.Font = Theme.FontB;
+                Label hint1 = Theme.NewHint("Use um .zip de pacote que você já baixou (ex.: anr-fg-V.B21-full.zip).", 20, 2);
+                Button bFile = Theme.NewButton("Escolher arquivo .zip...", 20, 4, 185, 34, "ghost");
+                Button bRevert = Theme.NewButton("Voltar ao pacote embutido", 215, 4, 195, 34, "ghost");
+                bRevert.Enabled = PackageStore.UsingOverride;
+                Button bAll = Theme.NewButton("Atualizar em todos os jogos instalados", 20, 4, 300, 34, "ghost");
+                Button bOld = Theme.NewButton("Atualizar só os desatualizados", 328, 4, 260, 34, "ghost");
+                Label udMsg = new Label();
+                udMsg.Location = new Point(20, 0);
+                udMsg.Size = new Size(rw - 40, 52);
+                udMsg.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                udMsg.ForeColor = Theme.Muted;
+
+                // ---------------- linhas (empilhadas de cima para baixo)
+                Panel r;
+                r = Theme.AddRow(body, 38); r.Controls.Add(lblInfo);
+
+                r = Theme.AddRow(body, 32);
+                r.Controls.Add(hA);
+                r.Controls.Add(MakeReleasesLink(r, delegate { return udPkgRepo.Text; }));
+                r = Theme.AddRow(body, 24); r.Controls.Add(hintA);
+                r = Theme.AddRow(body, 46); r.Controls.Add(udPkgRepo); r.Controls.Add(bCheckPkg);
+                r = Theme.AddRow(body, 0); r.Controls.Add(relPkg); CollapseWithText(relPkg, r, 56, f);
+                r = Theme.AddRow(body, 0); r.Controls.Add(bApplyPkg); CollapseWithVisible(bApplyPkg, r, 46, f);
+
+                r = Theme.AddRow(body, 40);
+                r.Controls.Add(hB);
+                r.Controls.Add(MakeReleasesLink(r, delegate { return udRepo.Text; }));
+                r.Height = 44;
+                r = Theme.AddRow(body, 24); r.Controls.Add(hintB);
+                r = Theme.AddRow(body, 46); r.Controls.Add(udRepo); r.Controls.Add(bCheck);
+                r = Theme.AddRow(body, 0); r.Controls.Add(relInfo); CollapseWithText(relInfo, r, 50, f);
+                r = Theme.AddRow(body, 0); r.Controls.Add(bApply); CollapseWithVisible(bApply, r, 46, f);
+
+                r = Theme.AddRow(body, 36); r.Controls.Add(udAuto);
+
+                r = Theme.AddRow(body, 36); r.Controls.Add(h1);
+                r = Theme.AddRow(body, 24); r.Controls.Add(hint1);
+                r = Theme.AddRow(body, 44); r.Controls.Add(bFile); r.Controls.Add(bRevert);
+                r = Theme.AddRow(body, 44); r.Controls.Add(bAll); r.Controls.Add(bOld);
+                r = Theme.AddRow(body, 0); r.Controls.Add(udMsg); CollapseWithText(udMsg, r, 58, f);
+
                 Action refreshHeader = delegate
                 {
                     string src = PackageStore.UsingOverride ? "importado" : "embutido";
@@ -2309,56 +3579,6 @@ namespace AnrFgManager
                     lblSub.Text = "Apex Neural Rendering  " + PackageStore.PackageVersion;
                 };
                 refreshHeader();
-                f.Controls.Add(lblInfo);
-
-                // ================= A) pacote ANR FG (GitHub oficial)
-                Label hA = Theme.NewLabel("Pacote ANR FG  ·  atualizações pelo GitHub", 20, 50); hA.Font = Theme.FontB;
-                f.Controls.Add(hA);
-                f.Controls.Add(Theme.NewHint("Repositório oficial das releases do ANR FG (padrão: apex-compute/ANR).", 20, 74));
-                RoundBox udPkgRepo = Theme.NewInput(20, 98, 430, false);
-                udPkgRepo.Text = string.IsNullOrEmpty(settings.PackageRepo) ? AppUpdater.DefaultPackageRepo : settings.PackageRepo;
-                Button bCheckPkg = Theme.NewButton("Verificar agora", 460, 98, 160, 34, "primary");
-                Label relPkg = new Label();
-                relPkg.Location = new Point(20, 140);
-                relPkg.Size = new Size(600, 46);
-                relPkg.ForeColor = Theme.Muted;
-                Button bApplyPkg = Theme.NewButton("Baixar e importar", 20, 190, 190, 36, "primary");
-                bApplyPkg.Visible = false;
-
-                // ================= B) programa (opcional)
-                Label hB = Theme.NewLabel("Programa (ANR FG Manager)  ·  atualizações pelo GitHub  (opcional)", 20, 242); hB.Font = Theme.FontB;
-                f.Controls.Add(hB);
-                f.Controls.Add(Theme.NewHint("Só se você publica releases do próprio programa. Deixe em branco se não usa.", 20, 266));
-                RoundBox udRepo = Theme.NewInput(20, 290, 430, false);
-                udRepo.Text = settings.GithubRepo ?? "";
-                Button bCheck = Theme.NewButton("Verificar", 460, 290, 160, 34, "ghost");
-                Label relInfo = new Label();
-                relInfo.Location = new Point(20, 332);
-                relInfo.Size = new Size(600, 40);
-                relInfo.ForeColor = Theme.Muted;
-                Button bApply = Theme.NewButton("Atualizar o programa", 20, 374, 200, 36, "primary");
-                bApply.Visible = false;
-
-                DarkCheck udAuto = Theme.NewCheck("Verificar atualizações ao abrir o programa", 18, 422);
-                udAuto.Checked = settings.CheckOnStart;
-
-                // ================= C) importacao manual
-                Label h1 = Theme.NewLabel("Importar pacote manualmente", 20, 462); h1.Font = Theme.FontB;
-                f.Controls.Add(h1);
-                f.Controls.Add(Theme.NewHint("Use um .zip de pacote que você já baixou (ex.: anr-fg-V.B21-full.zip).", 20, 486));
-                Button bFile = Theme.NewButton("Escolher arquivo .zip...", 20, 512, 185, 34, "ghost");
-                Button bRevert = Theme.NewButton("Voltar ao pacote embutido", 215, 512, 195, 34, "ghost");
-                bRevert.Enabled = PackageStore.UsingOverride;
-                Button bAll = Theme.NewButton("Atualizar o ANR FG em todos os jogos instalados", 20, 556, 360, 34, "ghost");
-
-                Label udMsg = new Label();
-                udMsg.Location = new Point(20, 602);
-                udMsg.Size = new Size(600, 56);
-                udMsg.ForeColor = Theme.Muted;
-
-                Button bClose = Theme.NewButton("Fechar", 534, 662, 86, 34, "ghost");
-                bClose.DialogResult = DialogResult.Cancel;
-                f.CancelButton = bClose;
 
                 // ---- importar um .zip de pacote (usado pelo arquivo local e pelo download do GitHub)
                 Func<string, Label, bool> importZip = delegate(string zipPath, Label target)
@@ -2374,6 +3594,7 @@ namespace AnrFgManager
                             return false;
                         }
                         refreshHeader();
+                        RefreshAllStatuses();
                         bRevert.Enabled = PackageStore.UsingOverride;
                         target.ForeColor = Theme.Ok;
                         target.Text = "Pacote importado: " + oldV + " → " + newV + ".";
@@ -2390,33 +3611,33 @@ namespace AnrFgManager
                 };
 
                 ReleaseInfo shownPkg = null;
-                Action<ReleaseInfo> showPkg = delegate(ReleaseInfo r)
+                Action<ReleaseInfo> showPkg = delegate(ReleaseInfo rel)
                 {
-                    shownPkg = r;
+                    shownPkg = rel;
                     bApplyPkg.Visible = false;
-                    if (r == null) return;
-                    if (r.PkgNumber <= 0)
+                    if (rel == null) return;
+                    if (rel.PkgNumber <= 0)
                     {
                         relPkg.ForeColor = Theme.Warn;
-                        relPkg.Text = "Não consegui identificar a versão da release \"" + r.Tag + "\". Veja em: " + r.Page;
+                        relPkg.Text = "Não consegui identificar a versão da release \"" + rel.Tag + "\". Veja em: " + rel.Page;
                     }
                     else if (AppUpdater.ParsePackageNumber(PackageStore.PackageVersion) <= 0)
                     {
                         relPkg.ForeColor = Theme.Warn;
-                        relPkg.Text = "Não consegui identificar a versão do pacote atual. Última release: " + r.PkgText + ".\n" + Shorten(r.Notes, 120);
-                        bApplyPkg.Visible = !string.IsNullOrEmpty(r.PkgUrl);
+                        relPkg.Text = "Não consegui identificar a versão do pacote atual. Última release: " + rel.PkgText + ".\n" + Shorten(rel.Notes, 120);
+                        bApplyPkg.Visible = !string.IsNullOrEmpty(rel.PkgUrl);
                     }
-                    else if (AppUpdater.IsPackageNewer(r, PackageStore.PackageVersion))
+                    else if (AppUpdater.IsPackageNewer(rel, PackageStore.PackageVersion))
                     {
-                        if (string.IsNullOrEmpty(r.PkgUrl))
+                        if (string.IsNullOrEmpty(rel.PkgUrl))
                         {
                             relPkg.ForeColor = Theme.Warn;
-                            relPkg.Text = "Pacote " + r.PkgText + " disponível, mas sem o arquivo anr-fg-*-full.zip. Baixe em: " + r.Page;
+                            relPkg.Text = "Pacote " + rel.PkgText + " disponível, mas sem o arquivo anr-fg-*-full.zip. Baixe em: " + rel.Page;
                         }
                         else
                         {
                             relPkg.ForeColor = Theme.Warn;
-                            relPkg.Text = "Pacote " + r.PkgText + " disponível (você usa " + PackageStore.PackageVersion + ").\n" + Shorten(r.Notes, 170);
+                            relPkg.Text = "Pacote " + rel.PkgText + " disponível (você usa " + PackageStore.PackageVersion + ").\n" + Shorten(rel.Notes, 170);
                             bApplyPkg.Visible = true;
                         }
                     }
@@ -2446,17 +3667,17 @@ namespace AnrFgManager
                     relPkg.Text = "Consultando o GitHub...";
                     Application.DoEvents();
                     string err;
-                    ReleaseInfo r = AppUpdater.CheckLatest(repo, out err);
-                    if (r == null)
+                    ReleaseInfo rel = AppUpdater.CheckLatest(repo, settings.PackagePrerelease, out err);
+                    if (rel == null)
                     {
                         relPkg.ForeColor = Theme.Err;
                         relPkg.Text = err;
                         bApplyPkg.Visible = false;
                         return;
                     }
-                    pendingPackage = AppUpdater.IsPackageNewer(r, PackageStore.PackageVersion) ? r : null;
+                    pendingPackage = AppUpdater.IsPackageNewer(rel, PackageStore.PackageVersion) ? rel : null;
                     RefreshUpdateLink();
-                    showPkg(r);
+                    showPkg(rel);
                 };
 
                 bApplyPkg.Click += delegate
@@ -2486,20 +3707,20 @@ namespace AnrFgManager
 
                 // ---- programa
                 ReleaseInfo shown = null;
-                Action<ReleaseInfo> showRelease = delegate(ReleaseInfo r)
+                Action<ReleaseInfo> showRelease = delegate(ReleaseInfo rel)
                 {
-                    shown = r;
+                    shown = rel;
                     bApply.Visible = false;
-                    if (r == null) return;
-                    if (r.Ver == null)
+                    if (rel == null) return;
+                    if (rel.Ver == null)
                     {
                         relInfo.ForeColor = Theme.Warn;
-                        relInfo.Text = "A release \"" + r.Tag + "\" não tem número de versão do programa (use tags como v2.3.0). Este repositório parece publicar outra coisa.";
+                        relInfo.Text = "A release \"" + rel.Tag + "\" não tem número de versão do programa (use tags como v2.3.0). Este repositório parece publicar outra coisa.";
                     }
-                    else if (AppUpdater.IsNewer(r))
+                    else if (AppUpdater.IsNewer(rel))
                     {
                         relInfo.ForeColor = Theme.Warn;
-                        relInfo.Text = "Versão " + r.VersionText + " disponível (você usa a " + PackageStore.AppVersion + ").\n" + Shorten(r.Notes, 120);
+                        relInfo.Text = "Versão " + rel.VersionText + " disponível (você usa a " + PackageStore.AppVersion + ").\n" + Shorten(rel.Notes, 120);
                         bApply.Visible = true;
                     }
                     else
@@ -2528,17 +3749,17 @@ namespace AnrFgManager
                     relInfo.Text = "Consultando o GitHub...";
                     Application.DoEvents();
                     string err;
-                    ReleaseInfo r = AppUpdater.CheckLatest(repo, out err);
-                    if (r == null)
+                    ReleaseInfo rel = AppUpdater.CheckLatest(repo, settings.ProgramPrerelease, out err);
+                    if (rel == null)
                     {
                         relInfo.ForeColor = Theme.Err;
                         relInfo.Text = err;
                         bApply.Visible = false;
                         return;
                     }
-                    pendingRelease = AppUpdater.IsNewer(r) ? r : null;
+                    pendingRelease = AppUpdater.IsNewer(rel) ? rel : null;
                     RefreshUpdateLink();
-                    showRelease(r);
+                    showRelease(rel);
                 };
                 bApply.Click += delegate
                 {
@@ -2561,17 +3782,15 @@ namespace AnrFgManager
                     if (!Theme.ShowMsg(f, "Remover o pacote importado e voltar ao pacote embutido neste executável?", "Confirmar", true)) return;
                     PackageStore.RevertToEmbedded();
                     refreshHeader();
+                    RefreshAllStatuses();
                     bRevert.Enabled = false;
                     udMsg.ForeColor = Theme.Ok;
                     udMsg.Text = "Voltou ao pacote embutido (" + PackageStore.PackageVersion + ").";
                 };
                 bAll.Click += delegate { UpdateAllInstalled(f); };
+                bOld.Click += delegate { UpdateOutdated(f); };
 
-                f.Controls.AddRange(new Control[] {
-                    udPkgRepo, bCheckPkg, relPkg, bApplyPkg,
-                    udRepo, bCheck, relInfo, bApply,
-                    udAuto, bFile, bRevert, bAll, udMsg, bClose
-                });
+                f.Shown += delegate { Theme.FitFormHeight(f); };
                 f.ShowDialog(this);
 
                 string pkgSaved = AppUpdater.NormalizeRepo(udPkgRepo.Text);
@@ -2581,7 +3800,277 @@ namespace AnrFgManager
                 settings.CheckOnStart = udAuto.Checked;
                 settings.Save();
             }
-            if (restartAfter) Close();
+            if (restartAfter) ExitApp();
+        }
+
+
+        // ---------------------------------------------------------------- overlay de FPS (global ou por jogo)
+        private sealed class FpsRowUi
+        {
+            public FpsOption Opt;
+            public Label Lbl;
+            public Control Ctl;
+        }
+
+        private void BuildTabFps()
+        {
+            cardFpsScope = Theme.NewCard("Onde esta configuração vale", 18, 14, 700, 128);
+            btnFpsGlobal = Theme.NewButton("Global  ·  todos os jogos", 20, 38, 240, 36, "primary");
+            btnFpsGame = Theme.NewButton("Só este jogo", 268, 38, 170, 36, "ghost");
+            tip.SetToolTip(btnFpsGlobal, "Uma configuração só, aplicada em todos os jogos com o ANR FG instalado");
+            tip.SetToolTip(btnFpsGame, "Configuração própria deste jogo; ele deixa de receber a global");
+            lblFpsInfo = new Label();
+            lblFpsInfo.Location = new Point(20, 82);
+            lblFpsInfo.Size = new Size(660, 40);
+            lblFpsInfo.ForeColor = Theme.Muted;
+            btnFpsGlobal.Click += delegate { SetFpsScope(true); };
+            btnFpsGame.Click += delegate { SetFpsScope(false); };
+            cardFpsScope.Controls.AddRange(new Control[] { btnFpsGlobal, btnFpsGame, lblFpsInfo });
+
+            cardFpsMain = Theme.NewCard("Overlay de FPS", 18, 154, 700, 400);
+            cardFpsAdv = Theme.NewCard("Avançado", 18, 566, 700, 400);
+            int my = 44;
+            int ay = 44;
+            for (int i = 0; i < FpsOverlay.Options.Length; i++)
+            {
+                FpsOption opt = FpsOverlay.Options[i];
+                CardPanel card = opt.Advanced ? cardFpsAdv : cardFpsMain;
+                int y = opt.Advanced ? ay : my;
+                FpsRowUi row = new FpsRowUi();
+                row.Opt = opt;
+                row.Lbl = Theme.NewLabel(opt.Label, 20, y + 7);
+                row.Ctl = MakeFpsControl(opt, 290, y);
+                card.Controls.Add(row.Lbl);
+                card.Controls.Add(row.Ctl);
+                if (opt.Hint.Length > 0) card.Controls.Add(Theme.NewHint(opt.Hint, 492, y + 8));
+                if (opt.Advanced) ay += 40; else my += 40;
+                fpsRows.Add(row);
+            }
+            cardFpsMain.Height = my + 12;
+            cardFpsAdv.Height = ay + 12;
+            cardFpsAdv.Visible = false;
+
+            btnFpsSave = Theme.NewButton("Salvar e aplicar", 18, 600, 180, 40, "primary");
+            btnFpsReload = Theme.NewButton("Recarregar", 206, 600, 120, 40, "ghost");
+            btnFpsAdv = Theme.NewButton("Mostrar avançado", 334, 600, 160, 40, "ghost");
+            lblFpsMsg = Theme.NewLabel("", 510, 611);
+            btnFpsSave.Click += delegate { SaveFps(); };
+            btnFpsReload.Click += delegate { RefreshFpsTab(); };
+            btnFpsAdv.Click += delegate
+            {
+                cardFpsAdv.Visible = !cardFpsAdv.Visible;
+                btnFpsAdv.Text = cardFpsAdv.Visible ? "Esconder avançado" : "Mostrar avançado";
+                LayoutPages();
+            };
+            tabFps.Controls.AddRange(new Control[] { cardFpsScope, cardFpsMain, cardFpsAdv, btnFpsSave, btnFpsReload, btnFpsAdv, lblFpsMsg });
+        }
+
+        private Control MakeFpsControl(FpsOption opt, int x, int y)
+        {
+            if (opt.Kind == "key")
+            {
+                KeyBox kb = new KeyBox();
+                kb.DefaultName = opt.DefaultName;
+                kb.Location = new Point(x, y);
+                kb.Size = new Size(190, 34);
+                return kb;
+            }
+            if (opt.Kind == "number")
+            {
+                RoundBox nb = Theme.NewInput(x, y, 190, false);
+                nb.SetCue("auto (padrão)");
+                nb.MaxLength = 8;
+                nb.KeyPress += delegate(object s, KeyPressEventArgs e)
+                {
+                    if (!char.IsControl(e.KeyChar) && !char.IsDigit(e.KeyChar) && e.KeyChar != '.' && e.KeyChar != ',') e.Handled = true;
+                };
+                return nb;
+            }
+            DarkCombo cb = Theme.NewCombo(x, y + 2, 190);
+            cb.Items.Add("auto (padrão)");
+            for (int i = 0; i < opt.Labels.Length; i++) cb.Items.Add(opt.Labels[i]);
+            cb.SelectedIndex = 0;
+            return cb;
+        }
+
+        private void SetFpsControl(FpsRowUi row, string v)
+        {
+            FpsOption o = row.Opt;
+            if (string.IsNullOrEmpty(v) || v.Trim().Length == 0) v = "auto";
+            v = v.Trim();
+            if (o.Kind == "key") { ((KeyBox)row.Ctl).FromIni(v); return; }
+            if (o.Kind == "number")
+            {
+                ((RoundBox)row.Ctl).Text = v.Equals("auto", StringComparison.OrdinalIgnoreCase) ? "" : v;
+                return;
+            }
+            DarkCombo cb = (DarkCombo)row.Ctl;
+            if (v.Equals("auto", StringComparison.OrdinalIgnoreCase)) { cb.SelectedIndex = 0; return; }
+            for (int i = 0; i < o.Values.Length; i++)
+            {
+                if (string.Equals(o.Values[i], v, StringComparison.OrdinalIgnoreCase)) { cb.SelectedIndex = i + 1; return; }
+            }
+            // valor fora da lista (editado a mao): mostra como esta
+            if (cb.Items.Count > o.Values.Length + 1) cb.Items.RemoveAt(cb.Items.Count - 1);
+            cb.Items.Add(v);
+            cb.SelectedIndex = cb.Items.Count - 1;
+        }
+
+        private string GetFpsControl(FpsRowUi row)
+        {
+            FpsOption o = row.Opt;
+            if (o.Kind == "key") return ((KeyBox)row.Ctl).ToIniValue();
+            if (o.Kind == "number")
+            {
+                string t = (((RoundBox)row.Ctl).Text ?? "").Trim().Replace(',', '.');
+                double d;
+                if (t.Length == 0 || !double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) return "auto";
+                return d.ToString("0.###", CultureInfo.InvariantCulture);
+            }
+            DarkCombo cb = (DarkCombo)row.Ctl;
+            int idx = cb.SelectedIndex;
+            if (idx <= 0) return "auto";
+            if (idx <= o.Values.Length) return o.Values[idx - 1];
+            return Convert.ToString(cb.SelectedItem);
+        }
+
+        private bool FpsGameInstalled()
+        {
+            string g = GetGame();
+            if (g.Length == 0) return false;
+            return AnrInstaller.HasRecord(g) && File.Exists(Path.Combine(g, "OptiScaler.ini"));
+        }
+
+        private void UpdateFpsScopeUi()
+        {
+            if (btnFpsGlobal == null) return;
+            btnFpsGlobal.Tag = fpsScopeGlobal ? "primary" : "ghost";
+            btnFpsGame.Tag = fpsScopeGlobal ? "ghost" : "primary";
+            Theme.UpdateBtnColors(btnFpsGlobal);
+            Theme.UpdateBtnColors(btnFpsGame);
+            GameInfo cg = GetCurrentGame();
+            string gp = GetGame().TrimEnd('\\');
+            string name = (cg != null) ? cg.Name : (gp.Length > 0 ? Path.GetFileName(gp) : "este jogo");
+            lblFpsInfo.Text = fpsScopeGlobal
+                ? "Vale para todos os jogos com o ANR FG instalado (menos os marcados como \"Só este jogo\") e é reaplicada depois de instalar ou atualizar o ANR FG."
+                : "Vale só para " + name + ". Este jogo deixa de receber a configuração global, e a dele também é mantida ao reinstalar.";
+        }
+
+        private void UpdateFpsButtons()
+        {
+            if (btnFpsSave == null) return;
+            bool inst = FpsGameInstalled();
+            btnFpsSave.Enabled = fpsScopeGlobal || inst;
+            btnFpsGame.Enabled = inst;
+        }
+
+        // preenche os controles com a fonte do escopo atual (global salva, ou o .ini do jogo)
+        private void LoadFpsValues()
+        {
+            Dictionary<string, string> vals;
+            if (fpsScopeGlobal && settings.FpsGlobal.Count > 0) vals = settings.FpsGlobal;
+            else vals = FpsOverlay.ReadOptions(Path.Combine(GetGame(), "OptiScaler.ini"));
+            for (int i = 0; i < fpsRows.Count; i++)
+            {
+                string v;
+                if (!vals.TryGetValue(fpsRows[i].Opt.Key, out v)) v = "auto";
+                SetFpsControl(fpsRows[i], v);
+            }
+            if (lblFpsMsg != null) lblFpsMsg.Text = "";
+        }
+
+        private void SetFpsScope(bool global)
+        {
+            fpsScopeGlobal = global;
+            UpdateFpsScopeUi();
+            LoadFpsValues();
+            UpdateFpsButtons();
+        }
+
+        private void RefreshFpsTab()
+        {
+            if (tabFps == null || cardFpsMain == null || btnFpsSave == null) return;
+            fpsScopeGlobal = !settings.IsFpsCustom(GetGame());
+            UpdateFpsScopeUi();
+            LoadFpsValues();
+            UpdateFpsButtons();
+        }
+
+        private int ApplyFpsGlobalToAll()
+        {
+            int n = 0;
+            foreach (GameInfo gi in dgGames)
+            {
+                if (gi == null || string.IsNullOrEmpty(gi.ExeDir) || gi.Status != "Instalado") continue;
+                if (settings.IsFpsCustom(gi.ExeDir)) continue;
+                string ini = Path.Combine(gi.ExeDir, "OptiScaler.ini");
+                if (!File.Exists(ini)) continue;
+                try { FpsOverlay.Apply(ini, settings.FpsGlobal); n++; } catch { }
+            }
+            return n;
+        }
+
+        private void SaveFps()
+        {
+            string g = GetGame();
+            Dictionary<string, string> vals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < fpsRows.Count; i++) vals[fpsRows[i].Opt.Key] = GetFpsControl(fpsRows[i]);
+            try
+            {
+                if (!fpsScopeGlobal)
+                {
+                    string ini = Path.Combine(g, "OptiScaler.ini");
+                    if (!File.Exists(ini)) throw new FileNotFoundException("Este jogo ainda não tem o ANR FG instalado.");
+                    FpsOverlay.Apply(ini, vals);
+                    settings.SetFpsCustom(g, true);
+                    settings.Save();
+                    lblFpsMsg.ForeColor = Theme.Ok;
+                    lblFpsMsg.Text = "Salvo só para este jogo. Reinicie o jogo.";
+                }
+                else
+                {
+                    settings.FpsGlobal.Clear();
+                    foreach (KeyValuePair<string, string> kv in vals) settings.FpsGlobal[kv.Key] = kv.Value;
+                    settings.SetFpsCustom(g, false);
+                    settings.Save();
+                    int n = ApplyFpsGlobalToAll();
+                    lblFpsMsg.ForeColor = Theme.Ok;
+                    lblFpsMsg.Text = "Global salva e aplicada em " + n + " jogo(s). Reinicie os jogos.";
+                }
+                UpdateFpsScopeUi();
+            }
+            catch (Exception ex) { lblFpsMsg.ForeColor = Theme.Err; lblFpsMsg.Text = ex.Message; }
+        }
+
+        // reinstalar copia o OptiScaler.ini do pacote; isto guarda o overlay/atalhos antes e devolve depois
+        private void InstallPreservingFps(string dir, string proxy, Action<string> log)
+        {
+            if (!PackageStore.HasPackage)
+                throw new InvalidOperationException("Nenhum pacote ANR FG disponível. Baixe um em Atualizações (ou use a versão completa do programa).");
+            Dictionary<string, string> snap = FpsOverlay.Snapshot(Path.Combine(dir, "OptiScaler.ini"));
+            AnrInstaller.Install(dir, proxy, log);
+            RestoreFps(dir, snap, log);
+        }
+
+        private void RestoreFps(string dir, Dictionary<string, string> snap, Action<string> log)
+        {
+            try
+            {
+                string ini = Path.Combine(dir, "OptiScaler.ini");
+                if (!File.Exists(ini)) return;
+                Dictionary<string, string> vals = new Dictionary<string, string>(snap, StringComparer.OrdinalIgnoreCase);
+                bool custom = settings.IsFpsCustom(dir);
+                bool useGlobal = !custom && settings.FpsGlobal.Count > 0;
+                if (useGlobal)
+                {
+                    foreach (KeyValuePair<string, string> kv in settings.FpsGlobal) vals[kv.Key] = kv.Value;
+                }
+                if (vals.Count == 0) return;
+                FpsOverlay.Apply(ini, vals);
+                if (log != null)
+                    log("Overlay de FPS e atalhos mantidos (" + (custom ? "configuração só deste jogo" : (useGlobal ? "configuração global" : "o que o jogo já tinha")) + ").");
+            }
+            catch { }
         }
 
         // ---------------------------------------------------------------- imagens (icone do .exe e banner da Steam)
@@ -2695,21 +4184,105 @@ namespace AnrFgManager
         private void RequestGameBanner(GameInfo g)
         {
             if (heroImg != null) { heroImg.Dispose(); heroImg = null; }
-            if (g != null && g.Store == "Steam" && !string.IsNullOrEmpty(g.AppId))
+            if (g != null)
             {
-                string id = g.AppId;
-                bannerFor = id;
-                string path = FindSteamLocalImage(id, "library_hero.jpg");
-                if (path == null) path = FindSteamLocalImage(id, "header.jpg");
-                if (path == null)
+                // 1) banner escolhido pelo usuario ou baixado da internet para este jogo
+                string custom = BannerService.Lookup(g.Key);
+                if (custom != null) heroImg = LoadImageSafe(custom);
+
+                // 2) Steam: cache local da Steam ou download da loja
+                bool steam = (g.Store == "Steam" && !string.IsNullOrEmpty(g.AppId));
+                if (heroImg == null && steam)
                 {
-                    string cached = Path.Combine(GetImgDir(), id + "_hero.jpg");
-                    if (File.Exists(cached)) path = cached;
-                    else StartBannerDownload(id, "library_hero.jpg");
+                    string id = g.AppId;
+                    bannerFor = id;
+                    string path = FindSteamLocalImage(id, "library_hero.jpg");
+                    if (path == null) path = FindSteamLocalImage(id, "header.jpg");
+                    if (path == null)
+                    {
+                        string cached = Path.Combine(GetImgDir(), id + "_hero.jpg");
+                        if (File.Exists(cached)) path = cached;
+                        else StartBannerDownload(id, "library_hero.jpg");
+                    }
+                    if (path != null) heroImg = LoadImageSafe(path);
                 }
-                if (path != null) heroImg = LoadImageSafe(path);
+
+                // 3) sem banner: procura na internet (so se ainda nao procurou, ou se passou uma semana)
+                if (heroImg == null && custom == null && !steam && settings.AutoBanner && !BannerService.RecentMiss(g.Key))
+                    StartBannerSearch(g, g.Name, false);
             }
             if (pHeader != null) pHeader.Invalidate();
+        }
+
+        // procura o banner na internet em segundo plano e guarda o resultado para este jogo
+        private void StartBannerSearch(GameInfo g, string term, bool manual)
+        {
+            string key = g.Key;
+            if (bannerSearching.Contains(key)) return;
+            bannerSearching.Add(key);
+            string sgdb = settings.SteamGridDbKey ?? "";
+            System.Threading.Thread t = new System.Threading.Thread(delegate()
+            {
+                string source, err;
+                string file = BannerService.Search(term, sgdb, key, out source, out err);
+                if (file != null) BannerService.SaveFound(key, file, source);
+                else if (!manual || BannerService.Lookup(key) == null) BannerService.SaveMiss(key);
+                try { BeginInvoke(new MethodInvoker(delegate { bannerSearching.Remove(key); OnBannerSearchDone(key, file, source, err, manual); })); } catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void OnBannerSearchDone(string key, string file, string source, string err, bool manual)
+        {
+            GameInfo cur = GetCurrentGame();
+            if (cur != null && cur.Key == key) RequestGameBanner(cur);
+            if (manual)
+            {
+                Theme.ShowMsg(this,
+                    file != null ? "Banner encontrado (" + BannerService.SourceName(source) + ") e salvo para este jogo." : (err ?? "Nada encontrado."),
+                    "Banner", false);
+            }
+        }
+
+        private void BannerSearchDialog()
+        {
+            GameInfo g = GetCurrentGame();
+            if (g == null) return;
+            string term = Theme.Prompt(this, "Buscar banner na internet", "Nome do jogo para buscar:", "Buscar", g.Name);
+            if (string.IsNullOrEmpty(term)) return;
+            if (bannerSearching.Contains(g.Key))
+            {
+                Theme.ShowMsg(this, "Já estou procurando o banner deste jogo. Aguarde um instante.", "Banner", false);
+                return;
+            }
+            StartBannerSearch(g, term, true);
+        }
+
+        private void BannerPickFile()
+        {
+            GameInfo g = GetCurrentGame();
+            if (g == null) return;
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = "Escolha a imagem do banner";
+                d.Filter = "Imagens (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp";
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    BannerService.ImportFile(g.Key, d.FileName);
+                    RequestGameBanner(g);
+                }
+                catch (Exception ex) { Theme.ShowMsg(this, "Não foi possível usar essa imagem: " + ex.Message, "Banner", false); }
+            }
+        }
+
+        private void BannerRemove()
+        {
+            GameInfo g = GetCurrentGame();
+            if (g == null) return;
+            BannerService.SaveRemoved(g.Key);
+            RequestGameBanner(g);
         }
 
         // ---------------------------------------------------------------- jogar + bandeja do sistema
@@ -2729,7 +4302,7 @@ namespace AnrFgManager
             miOpen.ForeColor = Theme.Text;
             miExit.ForeColor = Theme.Text;
             miOpen.Click += delegate { ShowFromTray(); };
-            miExit.Click += delegate { tray.Visible = false; Show(); Close(); };
+            miExit.Click += delegate { ExitApp(); };
             tray.ContextMenuStrip = tm;
             tray.DoubleClick += delegate { ShowFromTray(); };
 
@@ -2757,18 +4330,60 @@ namespace AnrFgManager
 
         private void ShowFromTray()
         {
+            bool wasHidden = !Visible;
             if (tray != null) tray.Visible = false;
             Show();
-            WindowState = prevState;
+            if (wasHidden || WindowState == FormWindowState.Minimized)
+                WindowState = (prevState == FormWindowState.Minimized) ? FormWindowState.Normal : prevState;
             Activate();
         }
 
         private void HideToTray()
         {
+            HideToTray(true);
+        }
+
+        private void HideToTray(bool balloon)
+        {
             prevState = (WindowState == FormWindowState.Minimized) ? FormWindowState.Normal : WindowState;
             tray.Visible = true;
             Hide();
-            tray.ShowBalloonTip(2500, "ANR FG Manager", "Continua aqui na bandeja. Clique duas vezes no ícone para abrir.", ToolTipIcon.Info);
+            if (balloon)
+                tray.ShowBalloonTip(2500, "ANR FG Manager", "Continua aqui na bandeja. Clique duas vezes no ícone para abrir. Para sair de vez: botão direito > Sair.", ToolTipIcon.Info);
+        }
+
+        // sai de verdade (ignora "fechar para a bandeja")
+        private void ExitApp()
+        {
+            reallyExit = true;
+            if (tray != null) tray.Visible = false;
+            Show();
+            Close();
+        }
+
+        // se o programa for aberto de novo enquanto roda na bandeja, so traz esta janela de volta
+        private void StartSingleInstanceListener()
+        {
+            try
+            {
+                showEvent = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, @"Local\ANRFGManager.Show");
+                System.Threading.Thread t = new System.Threading.Thread(delegate()
+                {
+                    while (true)
+                    {
+                        try
+                        {
+                            showEvent.WaitOne();
+                            if (reallyExit) return;
+                            BeginInvoke(new MethodInvoker(delegate { ShowFromTray(); }));
+                        }
+                        catch { return; }
+                    }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+            catch { }
         }
 
         // abre o jogo (Steam/Epic pelo proprio launcher; os demais direto pelo .exe)

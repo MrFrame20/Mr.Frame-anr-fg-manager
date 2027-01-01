@@ -135,7 +135,7 @@ namespace AnrFgManager
                 string exe = ExtractPayload(dir);
                 MakeShortcuts(exe, firstTime || hadStart, hadDesktop);
                 InstallInfo.RegisterUninstall(dir, ReadVersion(exe));
-                Process.Start(exe);
+                Process.Start(exe, "/wait");
                 return 0;
             }
             catch (Exception ex)

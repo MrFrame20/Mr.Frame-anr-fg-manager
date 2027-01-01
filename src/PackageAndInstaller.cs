@@ -20,6 +20,7 @@ namespace AnrFgManager
         public bool Foreign;
         public string Proxy;
         public string InstalledAt;
+        public string PackageVersion;
     }
 
     public class AppSettings
@@ -36,7 +37,36 @@ namespace AnrFgManager
         public bool CheckOnStart = true;
         public string GithubRepo = AppUpdater.DefaultRepo;
         public string PackageRepo = AppUpdater.DefaultPackageRepo;
+        public bool ProgramPrerelease = false;
+        public bool PackagePrerelease = false;
+        public string GithubToken = "";
+        public bool CloseToTray = false;
+        public bool AutoBanner = true;
+        public string SteamGridDbKey = "";
+        // overlay de FPS: configuracao global (valores gravados em todos os jogos) e jogos com configuracao propria
+        public Dictionary<string, string> FpsGlobal = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public List<string> FpsCustomGames = new List<string>();
+
+        private static string NormGameDir(string d) { return (d ?? "").Trim().TrimEnd('\\').ToLowerInvariant(); }
+
+        public bool IsFpsCustom(string dir)
+        {
+            string k = NormGameDir(dir);
+            for (int i = 0; i < FpsCustomGames.Count; i++)
+                if (string.Equals(FpsCustomGames[i], k, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        public void SetFpsCustom(string dir, bool on)
+        {
+            string k = NormGameDir(dir);
+            if (k.Length == 0) return;
+            FpsCustomGames.RemoveAll(delegate(string s) { return string.Equals(s, k, StringComparison.OrdinalIgnoreCase); });
+            if (on) FpsCustomGames.Add(k);
+        }
         public bool TrayOnPlay = true;
+        public string Language = "auto";
+        public Dictionary<string, Dictionary<string, string>> Profiles = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         public bool DownloadBanners = true;
 
         public static string GetDataDir()
@@ -111,10 +141,36 @@ namespace AnrFgManager
                         st.CheckOnStart = JsonHelper.GetBool(j, "checkOnStart", true);
                         st.GithubRepo = JsonHelper.GetString(j, "githubRepo", AppUpdater.DefaultRepo);
                         st.PackageRepo = JsonHelper.GetString(j, "packageRepo", AppUpdater.DefaultPackageRepo);
+                        st.ProgramPrerelease = JsonHelper.GetBool(j, "programPrerelease", false);
+                        st.PackagePrerelease = JsonHelper.GetBool(j, "packagePrerelease", false);
+                        st.GithubToken = JsonHelper.GetString(j, "githubToken", "");
+                        st.CloseToTray = JsonHelper.GetBool(j, "closeToTray", false);
+                        st.AutoBanner = JsonHelper.GetBool(j, "autoBanner", true);
+                        st.SteamGridDbKey = JsonHelper.GetString(j, "steamGridDbKey", "");
+                        Dictionary<string, object> fg = JsonHelper.GetDict(j, "fpsGlobal");
+                        if (fg != null)
+                        {
+                            foreach (KeyValuePair<string, object> kv in fg) st.FpsGlobal[kv.Key] = Convert.ToString(kv.Value);
+                        }
+                        st.FpsCustomGames = JsonHelper.GetStringList(j, "fpsCustomGames");
                         // versoes anteriores aceitavam o repositorio do pacote no campo do programa: corrige
                         if (string.Equals(st.GithubRepo, st.PackageRepo, StringComparison.OrdinalIgnoreCase)) st.GithubRepo = "";
+                        if (string.IsNullOrEmpty(st.GithubRepo)) st.GithubRepo = AppUpdater.DefaultRepo;
                         st.TrayOnPlay = JsonHelper.GetBool(j, "trayOnPlay", true);
                         st.DownloadBanners = JsonHelper.GetBool(j, "downloadBanners", true);
+                        st.Language = JsonHelper.GetString(j, "language", "auto");
+                        Dictionary<string, object> pj = JsonHelper.GetDict(j, "profiles");
+                        if (pj != null)
+                        {
+                            foreach (KeyValuePair<string, object> pk in pj)
+                            {
+                                Dictionary<string, object> pv = pk.Value as Dictionary<string, object>;
+                                if (pv == null) continue;
+                                Dictionary<string, string> pm = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                                foreach (KeyValuePair<string, object> e in pv) pm[e.Key] = Convert.ToString(e.Value);
+                                st.Profiles[pk.Key] = pm;
+                            }
+                        }
                     }
                 }
                 catch { }
@@ -159,8 +215,18 @@ namespace AnrFgManager
                 d["checkOnStart"] = CheckOnStart;
                 d["githubRepo"] = GithubRepo ?? "";
                 d["packageRepo"] = PackageRepo ?? "";
+                d["programPrerelease"] = ProgramPrerelease;
+                d["packagePrerelease"] = PackagePrerelease;
+                d["githubToken"] = GithubToken ?? "";
+                d["closeToTray"] = CloseToTray;
+                d["autoBanner"] = AutoBanner;
+                d["steamGridDbKey"] = SteamGridDbKey ?? "";
+                d["fpsGlobal"] = FpsGlobal;
+                d["fpsCustomGames"] = FpsCustomGames;
                 d["trayOnPlay"] = TrayOnPlay;
                 d["downloadBanners"] = DownloadBanners;
+                d["language"] = Language ?? "auto";
+                d["profiles"] = Profiles;
                 File.WriteAllText(GetSettingsFile(), JsonHelper.Serialize(d), new UTF8Encoding(true));
             }
             catch { }
@@ -169,12 +235,15 @@ namespace AnrFgManager
 
     public static class PackageStore
     {
-        public const string AppVersion = "2.2.3";
-        public const string ProductDir = "Apex Neural Rendering FG";
+        public const string AppVersion = "2.7.1";
+        // pasta do produto dentro de OptiScaler\custom: "Apex Neural Rendering FG" (pacotes FG V.B##)
+        // ou "Apex Neural Rendering" (pacotes ANR 0.2.x, com FG + SR + RR). Detectada no .zip ativo.
+        public static string ProductDir { get; private set; }
+        public const string LegacyProductDir = "Apex Neural Rendering FG";
         private const string EmbeddedResourceName = "package.zip";
-        public static readonly string RelFgIni = "game/OptiScaler/custom/" + ProductDir + "/dlssg/nr_fg.ini";
+        public static string RelFgIni { get { return "game/OptiScaler/custom/" + ProductDir + "/dlssg/nr_fg.ini"; } }
         public static readonly string RelOptiIni = "game/OptiScaler.ini";
-        public static readonly string RelSizeTable = "game/OptiScaler/custom/" + ProductDir + "/dlssg/size_table.json";
+        public static string RelSizeTable { get { return "game/OptiScaler/custom/" + ProductDir + "/dlssg/size_table.json"; } }
 
         public static string OverrideZipPath
         {
@@ -188,9 +257,18 @@ namespace AnrFgManager
 
         public static string PackageVersion { get; private set; }
 
+        public static bool HasEmbedded
+        {
+            get { return Assembly.GetExecutingAssembly().GetManifestResourceInfo(EmbeddedResourceName) != null; }
+        }
+
+        // pacote disponivel (importado ou embutido); a versao enxuta nao embute nada
+        public static bool HasPackage { get { return UsingOverride || HasEmbedded; } }
+
         static PackageStore()
         {
             PackageVersion = "";
+            ProductDir = LegacyProductDir;
             ReloadMetadata();
         }
 
@@ -291,15 +369,58 @@ namespace AnrFgManager
             }
         }
 
+        // acha a pasta do produto (game/OptiScaler/custom/<pasta>/dlss[g]/...) dentro do .zip
+        public static string DetectProductDir(ZipArchive archive, string prefix)
+        {
+            string head = (prefix + "game/OptiScaler/custom/").Replace('\\', '/');
+            for (int i = 0; i < archive.Entries.Count; i++)
+            {
+                string norm = archive.Entries[i].FullName.Replace('\\', '/');
+                if (!norm.StartsWith(head, StringComparison.OrdinalIgnoreCase)) continue;
+                string rest = norm.Substring(head.Length);
+                int slash = rest.IndexOf('/');
+                if (slash <= 0) continue;
+                string dir = rest.Substring(0, slash);
+                string after = rest.Substring(slash + 1);
+                if (after.StartsWith("dlssg/", StringComparison.OrdinalIgnoreCase) || after.StartsWith("dlss/", StringComparison.OrdinalIgnoreCase))
+                    return dir;
+            }
+            return null;
+        }
+
+        private static string ManifestVersion(ZipArchive z, string prefix)
+        {
+            string[] names = new string[] { "anr_package.json", "nr_fg_package.json" };
+            for (int n = 0; n < names.Length; n++)
+            {
+                ZipArchiveEntry e = FindEntry(z, prefix, names[n]);
+                if (e == null) continue;
+                using (Stream es = e.Open())
+                using (StreamReader sr = new StreamReader(es, Encoding.UTF8))
+                {
+                    Dictionary<string, object> obj = JsonHelper.ParseObject(sr.ReadToEnd());
+                    string v = JsonHelper.GetString(obj, "version", "");
+                    if (!string.IsNullOrEmpty(v)) return v;
+                }
+            }
+            return "";
+        }
+
         public static void ReloadMetadata()
         {
             PackageVersion = "";
-            string json = ReadText("nr_fg_package.json");
-            if (!string.IsNullOrEmpty(json))
+            ProductDir = LegacyProductDir;
+            try
             {
-                Dictionary<string, object> obj = JsonHelper.ParseObject(json);
-                PackageVersion = JsonHelper.GetString(obj, "version", "");
+                using (Stream zs = OpenActiveZipStream())
+                using (ZipArchive za = new ZipArchive(zs, ZipArchiveMode.Read))
+                {
+                    string dir = DetectProductDir(za, DetectPrefix(za));
+                    if (!string.IsNullOrEmpty(dir)) ProductDir = dir;
+                    PackageVersion = ManifestVersion(za, DetectPrefix(za));
+                }
             }
+            catch { }
             if (string.IsNullOrEmpty(PackageVersion) && !UsingOverride)
             {
                 // plano B: numero da versao no nome do .zip embutido (gravado pelo build.cmd)
@@ -311,8 +432,11 @@ namespace AnrFgManager
                         {
                             using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
                             {
-                                System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(sr.ReadToEnd(), @"[Bb]\s*(\d+)");
-                                if (m.Success) PackageVersion = "V.B" + m.Groups[1].Value;
+                                string nm = sr.ReadToEnd();
+                                System.Text.RegularExpressions.Match mv = System.Text.RegularExpressions.Regex.Match(nm, @"(\d+\.\d+\.\d+)");
+                                System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(nm, @"[Bb]\s*(\d+)");
+                                if (mv.Success) PackageVersion = mv.Groups[1].Value;
+                                else if (m.Success) PackageVersion = "V.B" + m.Groups[1].Value;
                             }
                         }
                     }
@@ -330,18 +454,11 @@ namespace AnrFgManager
             {
                 string prefix = DetectPrefix(z);
                 ZipArchiveEntry dxgi = FindEntry(z, prefix, "game/dxgi.dll");
-                ZipArchiveEntry pkgJson = FindEntry(z, prefix, "nr_fg_package.json");
                 if (dxgi == null)
-                    return "O .zip não contém um pacote ANR FG válido (game/dxgi.dll ausente).";
-                if (pkgJson != null)
-                {
-                    using (Stream es = pkgJson.Open())
-                    using (StreamReader sr = new StreamReader(es, Encoding.UTF8))
-                    {
-                        Dictionary<string, object> obj = JsonHelper.ParseObject(sr.ReadToEnd());
-                        newVersion = JsonHelper.GetString(obj, "version", "");
-                    }
-                }
+                    return "O .zip não contém um pacote ANR FG/ANR com OptiScaler (game/dxgi.dll ausente). Use o anr-fg-...-full.zip ou o anr-...-optiscaler-full.zip (o \"standalone\" e o \"addon\" não servem).";
+                if (string.IsNullOrEmpty(DetectProductDir(z, prefix)))
+                    return "O .zip não tem a pasta do produto em game/OptiScaler/custom (pacote desconhecido).";
+                newVersion = ManifestVersion(z, prefix);
             }
 
             string dst = OverrideZipPath;
@@ -373,9 +490,59 @@ namespace AnrFgManager
 
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
+        // pastas de produto conhecidas (a do pacote ativo vem primeiro nas buscas)
+        private static string[] ProductDirs()
+        {
+            if (string.Equals(PackageStore.ProductDir, PackageStore.LegacyProductDir, StringComparison.OrdinalIgnoreCase))
+                return new string[] { PackageStore.LegacyProductDir, "Apex Neural Rendering" };
+            return new string[] { PackageStore.ProductDir, PackageStore.LegacyProductDir, "Apex Neural Rendering" };
+        }
+
+        // a pasta dlssg desta instalacao: a que existe no jogo (pode ser de um pacote anterior) ou a do pacote ativo
         public static string GetDlssgDir(string gameDir)
         {
-            return Path.Combine(gameDir, @"OptiScaler\custom\" + PackageStore.ProductDir + @"\dlssg");
+            string custom = Path.Combine(gameDir, @"OptiScaler\custom");
+            string[] dirs = ProductDirs();
+            for (int i = 0; i < dirs.Length; i++)
+            {
+                string d = Path.Combine(Path.Combine(custom, dirs[i]), "dlssg");
+                if (Directory.Exists(d)) return d;
+            }
+            return Path.Combine(Path.Combine(custom, PackageStore.ProductDir), "dlssg");
+        }
+
+        // arquivo de registro da instalacao: o nosso (nr_fg_install.json) ou o do instalador oficial do ANR 0.2.x
+        // (anr_optiscaler_install.json); devolve tambem a pasta de backup que acompanha cada um
+        public static string FindRecord(string optiDir, out string backupDir)
+        {
+            string[] rec = new string[] { "nr_fg_install.json", "anr_optiscaler_install.json" };
+            string[] bak = new string[] { "nr_fg_backup", "anr_optiscaler_backup" };
+            for (int i = 0; i < rec.Length; i++)
+            {
+                string p = Path.Combine(optiDir, rec[i]);
+                if (File.Exists(p)) { backupDir = Path.Combine(optiDir, bak[i]); return p; }
+            }
+            backupDir = Path.Combine(optiDir, bak[0]);
+            return null;
+        }
+
+        public static bool HasRecord(string gameDir)
+        {
+            string b;
+            return FindRecord(Path.Combine(gameDir, "OptiScaler"), out b) != null;
+        }
+
+        private static void CleanProductSub(string dir)
+        {
+            if (!Directory.Exists(dir)) return;
+            string[] files = Directory.GetFiles(dir);
+            for (int i = 0; i < files.Length; i++) File.Delete(files[i]);
+            string[] subs = Directory.GetDirectories(dir);
+            for (int i = 0; i < subs.Length; i++)
+            {
+                if (string.Equals(Path.GetFileName(subs[i]), "captures", StringComparison.OrdinalIgnoreCase)) continue;
+                Directory.Delete(subs[i], true);
+            }
         }
 
         public static GameState GetGameState(string gameDir)
@@ -390,8 +557,9 @@ namespace AnrFgManager
 
             s.Valid = true;
             string opti = Path.Combine(gameDir, "OptiScaler");
-            string record = Path.Combine(opti, "nr_fg_install.json");
-            if (File.Exists(record))
+            string bakDummy;
+            string record = FindRecord(opti, out bakDummy);
+            if (record != null)
             {
                 s.Installed = true;
                 try
@@ -400,6 +568,7 @@ namespace AnrFgManager
                     string px = JsonHelper.GetString(info, "proxy", "");
                     s.Proxy = string.IsNullOrEmpty(px) ? "dxgi.dll" : px;
                     s.InstalledAt = JsonHelper.GetString(info, "installed_at", null);
+                    s.PackageVersion = JsonHelper.GetString(info, "package_version", "");
                 }
                 catch
                 {
@@ -499,8 +668,9 @@ namespace AnrFgManager
                 throw new InvalidOperationException("Feche o jogo primeiro (" + running + " está em execução); nada foi alterado.");
 
             string opti = Path.Combine(gameDir, "OptiScaler");
-            string record = Path.Combine(opti, "nr_fg_install.json");
-            string backup = Path.Combine(opti, "nr_fg_backup");
+            string backup;
+            string record = FindRecord(opti, out backup);
+            if (record == null) record = Path.Combine(opti, "nr_fg_install.json");
 
             if (Directory.Exists(opti) && !File.Exists(record))
                 throw new InvalidOperationException(opti + " já existe e não é deste pacote; nada foi alterado.");
@@ -555,8 +725,10 @@ namespace AnrFgManager
                 File.WriteAllText(record, JsonHelper.Serialize(info), Encoding.ASCII);
             }
 
-            string newCustom = Path.Combine(gameDir, @"OptiScaler\custom\" + PackageStore.ProductDir);
-            string oldCustom = Path.Combine(gameDir, @"OptiScaler\custom\nrfg");
+            string customRoot = Path.Combine(gameDir, @"OptiScaler\custom");
+            string activeDir = PackageStore.ProductDir;
+            string newCustom = Path.Combine(customRoot, activeDir);
+            string oldCustom = Path.Combine(customRoot, "nrfg");
             if (Directory.Exists(oldCustom))
             {
                 if (Directory.Exists(newCustom))
@@ -565,16 +737,38 @@ namespace AnrFgManager
                     Directory.Move(oldCustom, newCustom);
             }
 
-            string iniPath = Path.Combine(newCustom, @"dlssg\nr_fg.ini");
-            string keepPath = iniPath + ".keep";
-            bool keep = File.Exists(iniPath);
-            if (keep)
-                File.Copy(iniPath, keepPath, true);
+            // guarda as configuracoes do usuario (nr_fg.ini e anr_sr.ini) num arquivo temporario: vale a do pacote
+            // ativo e, se nao houver, a da pasta de um pacote anterior (ex.: FG V.B20 -> ANR 0.2.x)
+            string[] knownDirs = ProductDirs();
+            string[] keepRel = new string[] { @"dlssg\nr_fg.ini", @"dlss\anr_sr.ini" };
+            Dictionary<string, string> kept = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (int r = 0; r < keepRel.Length; r++)
+            {
+                for (int d = 0; d < knownDirs.Length; d++)
+                {
+                    string src = Path.Combine(Path.Combine(customRoot, knownDirs[d]), keepRel[r]);
+                    if (!File.Exists(src)) continue;
+                    string tmp = Path.Combine(Path.GetTempPath(), "anrfg-keep-" + Guid.NewGuid().ToString("N") + ".ini");
+                    File.Copy(src, tmp, true);
+                    kept[keepRel[r]] = tmp;
+                    break;
+                }
+            }
+            bool keep = kept.ContainsKey(keepRel[0]);
+
+            // limpa o conteudo antigo (como o instalador oficial), preservando gravacoes (captures)
+            for (int d = 0; d < knownDirs.Length; d++)
+            {
+                CleanProductSub(Path.Combine(Path.Combine(customRoot, knownDirs[d]), "dlss"));
+                CleanProductSub(Path.Combine(Path.Combine(customRoot, knownDirs[d]), "dlssg"));
+            }
 
             string gameFull = Path.GetFullPath(gameDir).TrimEnd('\\');
             string gamePrefix = gameFull + "\\";
             int copied = 0;
 
+            try
+            {
             using (Stream zs = PackageStore.OpenActiveZipStream())
             using (ZipArchive z = new ZipArchive(zs, ZipArchiveMode.Read))
             {
@@ -605,11 +799,40 @@ namespace AnrFgManager
                     copied++;
                 }
             }
-
-            if (keep && File.Exists(keepPath))
+            }
+            finally
             {
-                if (File.Exists(iniPath)) File.Delete(iniPath);
-                File.Move(keepPath, iniPath);
+                // devolve as configuracoes do usuario (mesmo se a copia falhou no meio)
+                foreach (KeyValuePair<string, string> kv in kept)
+                {
+                    try
+                    {
+                        if (!File.Exists(kv.Value)) continue;
+                        string dest = Path.Combine(newCustom, kv.Key);
+                        Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                        File.Copy(kv.Value, dest, true);
+                        File.Delete(kv.Value);
+                    }
+                    catch { }
+                }
+            }
+
+            // pasta de um pacote anterior que ficou vazia
+            for (int d = 0; d < knownDirs.Length; d++)
+            {
+                if (string.Equals(knownDirs[d], activeDir, StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    string od = Path.Combine(customRoot, knownDirs[d]);
+                    if (Directory.Exists(od))
+                    {
+                        string[] sd = Directory.GetDirectories(od);
+                        for (int q = 0; q < sd.Length; q++)
+                            if (Directory.GetFileSystemEntries(sd[q]).Length == 0) Directory.Delete(sd[q]);
+                        if (Directory.GetFileSystemEntries(od).Length == 0) Directory.Delete(od);
+                    }
+                }
+                catch { }
             }
 
             Dictionary<string, object> installedMap = new Dictionary<string, object>();
@@ -622,6 +845,8 @@ namespace AnrFgManager
             }
             info["installed"] = installedMap;
             info["installed_at"] = DateTime.UtcNow.ToString("o");
+            info["package_version"] = PackageStore.PackageVersion ?? "";
+            info["product_dir"] = activeDir;
             File.WriteAllText(record, JsonHelper.Serialize(info), Encoding.ASCII);
 
             if (log != null)
@@ -652,8 +877,9 @@ namespace AnrFgManager
                 throw new InvalidOperationException("Feche o jogo primeiro (" + running + " está em execução); nada foi alterado.");
 
             string opti = Path.Combine(gameDir, "OptiScaler");
-            string record = Path.Combine(opti, "nr_fg_install.json");
-            if (!File.Exists(record))
+            string backupDir;
+            string record = FindRecord(opti, out backupDir);
+            if (record == null)
                 throw new InvalidOperationException("Nenhuma instalação nossa encontrada em " + gameDir);
 
             Dictionary<string, object> info = JsonHelper.ParseObject(File.ReadAllText(record, Encoding.UTF8));
@@ -666,7 +892,7 @@ namespace AnrFgManager
             {
                 string f = tracked[i];
                 string current = Path.Combine(gameDir, f);
-                string bak = Path.Combine(Path.Combine(opti, "nr_fg_backup"), f);
+                string bak = Path.Combine(backupDir, f);
                 string origHash = JsonHelper.GetString(originals, f, null);
                 if (!string.IsNullOrEmpty(origHash))
                 {

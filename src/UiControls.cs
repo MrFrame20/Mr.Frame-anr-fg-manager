@@ -97,6 +97,7 @@ namespace AnrFgManager
         public static readonly SolidBrush BrInput = new SolidBrush(Input);
         public static readonly SolidBrush BrTip = new SolidBrush(Color.FromArgb(30, 37, 50));
         public static readonly SolidBrush BrPillOk = new SolidBrush(Color.FromArgb(14, 54, 52));
+        public static readonly SolidBrush BrPillErr = new SolidBrush(Color.FromArgb(70, 24, 28));
         public static readonly SolidBrush BrPillWarn = new SolidBrush(Color.FromArgb(66, 50, 14));
 
         public static readonly Pen PenBorder = new Pen(Border, 1f);
@@ -263,6 +264,96 @@ namespace AnrFgManager
             f.ForeColor = Text;
             SetDarkTitle(f);
             return f;
+        }
+
+        // pergunta um texto simples; devolve o texto digitado (ou null se cancelar)
+        public static string Prompt(IWin32Window owner, string title, string label, string okText, string initial)
+        {
+            using (Form f = NewDarkForm(title, 520, 190))
+            {
+                Label l = NewLabel(label, 24, 22);
+                RoundBox tb = NewInput(24, 52, 472, false);
+                tb.Text = initial ?? "";
+                Button ok = NewButton(okText, 296, 122, 100, 36, "primary");
+                ok.DialogResult = DialogResult.OK;
+                Button cancel = NewButton("Cancelar", 404, 122, 92, 36, "ghost");
+                cancel.DialogResult = DialogResult.Cancel;
+                f.Controls.AddRange(new Control[] { l, tb, ok, cancel });
+                f.AcceptButton = ok;
+                f.CancelButton = cancel;
+                DialogResult r = (owner != null) ? f.ShowDialog(owner) : f.ShowDialog();
+                return (r == DialogResult.OK) ? tb.Text.Trim() : null;
+            }
+        }
+
+        // janela de dialogo que o usuario pode redimensionar
+        public static Form NewSizableForm(string title, int w, int h, int minW, int minH)
+        {
+            Form f = NewDarkForm(title, w, h);
+            f.FormBorderStyle = FormBorderStyle.Sizable;
+            f.MaximizeBox = true;
+            f.MinimumSize = new Size(minW, minH);
+            return f;
+        }
+
+        // linha empilhada (Dock = Top); as linhas ficam na ordem em que sao adicionadas
+        public static Panel AddRow(Control host, int height)
+        {
+            Panel p = new Panel();
+            p.BackColor = Bg;
+            p.Height = height;
+            p.Width = host.ClientSize.Width;
+            p.Dock = DockStyle.Top;
+            host.Controls.Add(p);
+            p.BringToFront();
+            return p;
+        }
+
+        public static Panel AddBottom(Control host, int height)
+        {
+            Panel p = new Panel();
+            p.BackColor = Bg;
+            p.Height = height;
+            p.Width = host.ClientSize.Width;
+            p.Dock = DockStyle.Bottom;
+            host.Controls.Add(p);
+            return p;
+        }
+
+        // area central de um dialogo: as linhas ficam aqui e a barra de rolagem so aparece se a janela for pequena
+        public static Panel NewScrollBody(Form f)
+        {
+            NoJumpPanel p = new NoJumpPanel();
+            p.BackColor = Bg;
+            p.AutoScroll = true;
+            p.Size = f.ClientSize;
+            p.Dock = DockStyle.Fill;
+            f.Controls.Add(p);
+            SetDarkScroll(p);
+            return p;
+        }
+
+        // cresce a janela se as linhas empilhadas (que podem expandir) nao couberem mais
+        public static void FitFormHeight(Form f)
+        {
+            int rows = 0;
+            int fixedH = 0;
+            Panel body = null;
+            foreach (Control c in f.Controls)
+            {
+                if (c is NoJumpPanel) body = (Panel)c;
+                else if (c.Dock == DockStyle.Top || c.Dock == DockStyle.Bottom) fixedH += c.Height;
+            }
+            Control host = (body != null) ? (Control)body : (Control)f;
+            foreach (Control c in host.Controls)
+            {
+                if (c.Dock == DockStyle.Top) rows += c.Height;
+            }
+            if (body != null) body.AutoScrollMinSize = new Size(0, rows);
+            int need = rows + fixedH;
+            int max = Screen.FromControl(f).WorkingArea.Height - 90;
+            if (need > max) need = max;
+            if (f.ClientSize.Height < need) f.ClientSize = new Size(f.ClientSize.Width, need);
         }
 
         public static ToolTip CreateDarkTooltip()
@@ -494,8 +585,11 @@ namespace AnrFgManager
             set { base.AllowDrop = value; Inner.AllowDrop = value; }
         }
 
+        public string CueText = "";
+
         public void SetCue(string text)
         {
+            CueText = text ?? "";
             if (Inner.IsHandleCreated) Native.Cue(Inner.Handle, text);
             else Inner.HandleCreated += delegate(object s, EventArgs e) { Native.Cue(Inner.Handle, text); };
         }
@@ -584,7 +678,13 @@ namespace AnrFgManager
 
     public class CardPanel : Panel
     {
-        private readonly string title;
+        private string title;
+
+        public string Title
+        {
+            get { return title; }
+            set { title = (value ?? "").ToUpperInvariant(); Invalidate(); }
+        }
 
         public CardPanel(string title, int x, int y, int w, int h)
         {
@@ -614,6 +714,15 @@ namespace AnrFgManager
             }
             if (title.Length > 0)
                 TextRenderer.DrawText(g, title, Theme.FontS, new Point(18, 11), Theme.Muted);
+        }
+    }
+
+    // painel que rola, mas NAO pula sozinho para o controle focado (era o que cortava o topo das abas)
+    public class NoJumpPanel : Panel
+    {
+        protected override Point ScrollToControl(Control activeControl)
+        {
+            return DisplayRectangle.Location;
         }
     }
 
@@ -798,6 +907,7 @@ namespace AnrFgManager
     public class KeyBox : Control
     {
         public int Vk = -2;   // -2 = padrao do OptiScaler (auto), -1 = nenhuma, >= 0 = codigo da tecla
+        public string DefaultName = "Insert";
         private bool capturing;
         public event EventHandler ValueChanged;
 
@@ -868,7 +978,7 @@ namespace AnrFgManager
         private string DisplayText()
         {
             if (capturing) return "Pressione a tecla...";
-            if (Vk == -2) return "Insert  (padrão)";
+            if (Vk == -2) return DefaultName + "  (padrão)";
             if (Vk < 0) return "Nenhuma";
             return NameOf(Vk) + "  (0x" + Vk.ToString("X2") + ")";
         }
